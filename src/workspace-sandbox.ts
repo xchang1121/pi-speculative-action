@@ -1253,7 +1253,7 @@ export function diffWorkspaceStructures(
 			};
 		byPath.set(relativePath, delta);
 		const current = after.entries.get(relativePath);
-		if (!isDigestFileMutation(delta.operation) && current?.kind === "file" && current.object) neededObjects.add(current.object);
+		if (current?.kind === "file" && current.object) neededObjects.add(current.object);
 	}
 	const effects: WorkspaceTransactionEffect[] = [];
 	const changedNames = new Set<string>(byPath.keys());
@@ -1287,9 +1287,22 @@ export function diffWorkspaceStructures(
 		if (delta) {
 			const reason = regularDeltaFailure(relativePath, previous, current, delta);
 			if (reason) return { effects: [], complete: false, reason };
+			if (current?.kind === "file" && current.object) {
+				originals ??= buildAnchors(before);
+				results ??= buildAnchors(after);
+			}
 			if (isDigestFileMutation(delta.operation)) {
 				const prevFile = previous as Extract<WorkspaceStructureEntry, { readonly kind: "file" }>;
 				const curFile = current as Extract<WorkspaceStructureEntry, { readonly kind: "file" }>;
+				const original = curFile.object ? originals?.get(curFile.object) : undefined;
+				const resultAnchor = curFile.object ? results?.get(curFile.object) : undefined;
+				if (
+					delta.operation === "set_metadata"
+						? original !== relativePath || resultAnchor !== relativePath
+						: original !== undefined || (curFile.object !== undefined && resultAnchor !== relativePath)
+				) {
+					return { effects: [], complete: false, reason: `delta_metadata_object:${relativePath}` };
+				}
 				effects.push({
 					logicalPath: projection.toLogical(path.join(after.root, relativePath)),
 					relativePath,
@@ -1654,27 +1667,50 @@ interface MetadataBaselineState {
 type ChangeBaselineState = RegularFileState | MetadataBaselineState | SandboxDirectoryState | SandboxSymlinkState | undefined;
 const isMetadataBaseline = (state: ChangeBaselineState): state is MetadataBaselineState =>
 	Boolean(state && "kind" in state && state.kind === "file_metadata");
-function matchSameContentCandidate(
-	before: WorkspaceStructureEntry | undefined,
-	after: WorkspaceStructureEntry | undefined,
+function findInheritedBeforeObject(
+	snapshot: WorkspaceStructureSnapshot,
+	cache: { map?: Map<string, string> },
+	objectId: string | undefined,
+): string | undefined {
+	if (!objectId) return undefined;
+	if (!cache.map) {
+		const map = new Map<string, string>();
+		for (const [name, entry] of snapshot.entries) {
+			if (name && entry.kind === "file" && entry.object && !map.has(entry.object)) map.set(entry.object, name);
+		}
+		cache.map = map;
+	}
+	return cache.map.get(objectId);
+}
+function matchDigestFileCandidate(
+	before: WorkspaceStructureSnapshot,
+	beforeCache: { map?: Map<string, string> },
+	beforeEntry: WorkspaceStructureEntry | undefined,
+	afterEntry: WorkspaceStructureEntry | undefined,
+	relativePath: string,
 ):
 	| readonly [
 			Extract<WorkspaceStructureEntry, { readonly kind: "file" }>,
 			Extract<WorkspaceStructureEntry, { readonly kind: "file" }>,
+			DigestFileOperation,
 	  ]
 	| undefined {
 	if (
-		before?.kind === "file" &&
-		after?.kind === "file" &&
-		before.links === 1 &&
-		after.links === 1 &&
-		!before.aliases &&
-		!after.aliases &&
-		before.ownership === after.ownership &&
-		before.size === after.size
+		beforeEntry?.kind !== "file" ||
+		afterEntry?.kind !== "file" ||
+		beforeEntry.links !== 1 ||
+		afterEntry.links !== 1 ||
+		beforeEntry.aliases ||
+		afterEntry.aliases ||
+		beforeEntry.ownership !== afterEntry.ownership ||
+		beforeEntry.size !== afterEntry.size
 	)
-		return [before, after];
-	return undefined;
+		return undefined;
+	if (beforeEntry.object && beforeEntry.object === afterEntry.object) return [beforeEntry, afterEntry, "set_metadata"];
+	// An object inherited from another existing file (`mv B A`) must preserve B's object anchor instead of creating a new inode.
+	const inherited = findInheritedBeforeObject(before, beforeCache, afterEntry.object);
+	if (inherited !== undefined && inherited !== relativePath) return undefined;
+	return [beforeEntry, afterEntry, "replace_metadata"];
 }
 export interface SandboxExecutionDelta {
 	readonly output: ToolSettlement;
@@ -5534,6 +5570,24 @@ function retainPools(pools: Iterable<ContentChunkPool>): () => Promise<void> {
 		if (releases.length) await Promise.all(releases.map((release) => release()));
 	};
 }
+function buildDigestFileDelta(
+	relativePath: string,
+	[beforeFile, afterFile, operation]: NonNullable<ReturnType<typeof matchDigestFileCandidate>>,
+	contentDigest: Sha256Digest,
+	beforeIdentity?: string,
+): WorkspaceRegularDelta {
+	return {
+		relativePath,
+		operation,
+		contentDigest,
+		contentSize: afterFile.size,
+		beforeMode: beforeFile.mode,
+		beforeModified: beforeFile.modified,
+		afterMode: afterFile.mode,
+		afterModified: afterFile.modified,
+		...(beforeIdentity ? { beforeIdentity } : {}),
+	};
+}
 async function captureWorkspaceChanges(
 	workspace: WorkspaceObservation,
 	before: WorkspaceStructureSnapshot,
@@ -5545,6 +5599,7 @@ async function captureWorkspaceChanges(
 		const capture = sharedWalk(captureFilesystemEntry);
 		const source = sharedWalk((target) => captureFilesystemEntry(target, undefined, view));
 		const maxBytes = workspace.contents?.limits.maxLogicalBytes ?? speculativeConfig().filesystem.maxTreeBytes;
+		const beforeObjectCache: { map?: Map<string, string> } = {};
 		return mapFilesystem(resources, async (resource): Promise<WorkspaceRegularDelta> => {
 			if (!resource || path.isAbsolute(resource) || resource.split("/").includes(".."))
 				throw new Error(`invalid sandbox change path: ${resource}`);
@@ -5556,23 +5611,11 @@ async function captureWorkspaceChanges(
 			await assertNoSymlinkPath(workspace.sandboxRoot, sandboxTarget, capture);
 			const beforeEntry = before.entries.get(resource), afterEntry = after.entries.get(resource);
 			const beforeState = workspace.baselineFrontier.has(resource) ? workspace.baselineFrontier.get(resource) : await workspace.readBase(resource);
-			const sameContent = matchSameContentCandidate(beforeEntry, afterEntry);
+			const sameContent = matchDigestFileCandidate(before, beforeObjectCache, beforeEntry, afterEntry, resource);
 			if (beforeState && sameContent) {
-				const [beforeFile, afterFile] = sameContent;
 				const afterDigest = await captureFileDigest(sandboxTarget, maxBytes, undefined, false);
-				if (afterDigest.bytesRead === afterFile.size && `sha256:${afterDigest.hash}` === contentDigest(beforeState.content)) {
-					return {
-						relativePath: resource,
-						operation: beforeFile.object && beforeFile.object === afterFile.object ? "set_metadata" : "replace_metadata",
-						contentDigest: contentDigest(beforeState.content),
-						contentSize: afterFile.size,
-						beforeMode: beforeFile.mode,
-						beforeModified: beforeFile.modified,
-						afterMode: afterFile.mode,
-						afterModified: afterFile.modified,
-						...(beforeState.settled ? { beforeIdentity: beforeState.settled } : {}),
-					};
-				}
+				if (afterDigest.bytesRead === sameContent[1].size && `sha256:${afterDigest.hash}` === contentDigest(beforeState.content))
+					return buildDigestFileDelta(resource, sameContent, contentDigest(beforeState.content), beforeState.settled);
 			}
 			const afterState = await readRegularState(sandboxTarget, undefined, undefined, workspace.contents);
 			return {
@@ -5960,8 +6003,7 @@ async function resolveThinkfsBindings(
 	for (const [rel, stat] of bindings.rows) {
 		const source = original.get(rel);
 		if (!source || stat.ino === rootStat.ino) return undefined;
-		const physical = Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, { dev: rootStat.dev, blksize: rootStat.blksize });
-		rows.set(rel, { physical, source });
+		rows.set(rel, { physical: rebaseOverlayStat(stat, { dev: rootStat.dev, blksize: rootStat.blksize }), source });
 	}
 	return rows;
 }
@@ -6357,9 +6399,9 @@ async function collectPreseededOverlayStats(
 				}
 				if (entry.isDir && curSrc.nlink !== entry.expectedNlink) {
 					liveSourcesByIno.set(src.ino, curSrc);
-					bySourceIno.set(src.ino, Object.assign(Object.create(Object.getPrototypeOf(entry.shieldStat)), entry.shieldStat, {
+					bySourceIno.set(src.ino, rebaseOverlayStat(entry.shieldStat, {
 						dev: overlayRootStat.dev, blksize: overlayRootStat.blksize, nlink: curSrc.nlink,
-					}) as BigIntStats);
+					}));
 				}
 			}
 			if (shieldEntries)
@@ -6372,6 +6414,9 @@ async function collectPreseededOverlayStats(
 		}
 	}
 	return { stats: bySourceIno, sources: liveSourcesByIno, hasUpper: topUpper.length > 0, synthesizedShield };
+}
+function rebaseOverlayStat(stat: BigIntStats, overrides: Partial<BigIntStats>): BigIntStats {
+	return Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, overrides) as BigIntStats;
 }
 function sameObservedNonAtimeStat(left: BigIntStats, right: BigIntStats): boolean {
 	return sameFilesystemIdentity(left, right) && left.blocks === right.blocks && left.blksize === right.blksize;
@@ -7523,10 +7568,11 @@ async function createWorkspaceTransactionDriver(
 			const maxTreeBytes = speculativeConfig().filesystem.maxTreeBytes;
 			let beforeEstimate = 0;
 			let afterEstimate = 0;
+			const beforeObjectCache: { map?: Map<string, string> } = {};
 			for (const relativePath of filePaths) {
 				const beforeEntry = before.entries.get(relativePath);
 				const afterEntry = after.entries.get(relativePath);
-				if (matchSameContentCandidate(beforeEntry, afterEntry)) continue;
+				if (matchDigestFileCandidate(before, beforeObjectCache, beforeEntry, afterEntry, relativePath)) continue;
 				if (beforeEntry?.kind === "file") beforeEstimate += beforeEntry.size;
 				if (afterEntry?.kind === "file") afterEstimate += afterEntry.size;
 				if (Math.max(beforeEstimate, afterEstimate) > maxTreeBytes)
@@ -7551,13 +7597,12 @@ async function createWorkspaceTransactionDriver(
 						)
 							return (firstFailure = `overlapping_workspace_before:${relativePath}`);
 						const entry = after.entries.get(relativePath);
-						const sameContent = matchSameContentCandidate(beforeEntry, entry);
+						const sameContent = matchDigestFileCandidate(before, beforeObjectCache, beforeEntry, entry, relativePath);
 						if (sameContent) {
-							const [beforeFile, afterFile] = sameContent;
 							const beforeDigest = await beforeView.digest(relativePath);
 							signal?.throwIfAborted();
 							const afterDigest = beforeDigest
-								? await captureDeferredDigest(relativePath, afterFile, settled.fenced, pinAfterVersions ? capture.pins : undefined)
+								? await captureDeferredDigest(relativePath, sameContent[1], settled.fenced, pinAfterVersions ? capture.pins : undefined)
 								: undefined;
 							if (beforeDigest && afterDigest && beforeDigest === afterDigest) {
 								const hostStat = !workspace.baselineFrontier.has(relativePath)
@@ -7565,17 +7610,7 @@ async function createWorkspaceTransactionDriver(
 									: undefined;
 								const beforeIdentity =
 									hostStat && workspace.hostBaseline?.settled(hostStat) ? fileIdentity(hostStat) : undefined;
-								return {
-									relativePath,
-									operation: beforeFile.object && beforeFile.object === afterFile.object ? "set_metadata" : "replace_metadata",
-									contentDigest: beforeDigest,
-									contentSize: afterFile.size,
-									beforeMode: beforeFile.mode,
-									beforeModified: beforeFile.modified,
-									afterMode: afterFile.mode,
-									afterModified: afterFile.modified,
-									...(beforeIdentity ? { beforeIdentity } : {}),
-								};
+								return buildDigestFileDelta(relativePath, sameContent, beforeDigest, beforeIdentity);
 							}
 						}
 						const previous = await readVersion(cp.versions, relativePath, false, capture.pins, cp.fenced);
@@ -7955,7 +7990,7 @@ async function createWorkspaceTransactionDriver(
 						return entry?.kind === "file" && !!entry.object && objects.has(entry.object);
 					})
 			: () => false;
-		// Compute the exact owned structural projection once so `late`, interference checks, and `nextAfter` agree identically.
+		// Compute the exact owned structural projection once so interference checks (up to `capturedAt`) and `nextAfter` agree identically.
 		const ownFiles = hasOwnedWrites ? paths.filter(mine) : [];
 		const ownSymlinks = hasOwnedWrites ? [...changedSymlinks].filter(mine) : [];
 		const ownDirs = hasOwnedWrites
@@ -7963,12 +7998,6 @@ async function createWorkspaceTransactionDriver(
 			: [];
 		const ownFileNames = new Set(ownFiles);
 		const projectedNames = new Set<string>([...ownFiles, ...ownSymlinks, ...ownDirs]);
-		if (hasOwnedWrites) {
-			for (const resource of projectedNames) {
-				if (Math.floor(after.entries.get(resource)?.changeTimeMs ?? -Infinity) > owned.endedAt)
-					return incomplete(`overlapping_workspace_write:late:${resource}`);
-			}
-		}
 		const pathDeadlines = new Map<string, number>();
 		const directoryDeadlines = new Map<string, number>();
 		let checkedInputs = false;

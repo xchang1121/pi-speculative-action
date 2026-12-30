@@ -325,13 +325,7 @@ export class ArtifactCAS {
 	async get(reference: ArtifactReference, signal?: AbortSignal): Promise<Buffer | undefined> {
 		validateArtifact(reference);
 		signal?.throwIfAborted();
-		if (process.platform === "linux" && reference.size <= artifactBlockBytes()) {
-			return readSmallArtifactSync(this.artifactPath(reference.digest), reference.size, reference.digest)?.bytes;
-		}
-		return verifyArtifact(
-			reference,
-			await readOptional(this.artifactPath(reference.digest), reference.size, signal),
-		);
+		return (await loadVerifiedSmallArtifact(this.artifactPath(reference.digest), reference, signal, reference.size <= artifactBlockBytes()))?.bytes;
 	}
 	/** Load and integrity-check a complete effect closure before any replay side effect begins. */
 	async load(
@@ -709,34 +703,23 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 				const takenAtMs = Date.now();
 				let diskStat: BigIntStats | undefined;
 				let image: Buffer | undefined;
-				let digestVerified = false;
-				if (readSmall && process.platform === "linux") {
-					const loaded = readSmallArtifactSync(artifactPath, reference.size, reference.digest);
+				if (readSmall) {
+					const loaded = await loadVerifiedSmallArtifact(artifactPath, reference, signal, true, true);
 					if (!loaded) return false;
 					diskStat = loaded.stat;
 					image = loaded.bytes;
-					digestVerified = true;
-				} else if (readSmall) {
-					image = await withFilesystemReadView(undefined, async (view) => {
-						diskStat = await view.stat(artifactPath, true).catch(() => undefined);
-						return readOptional(artifactPath, reference.size, signal, view);
-					});
 				}
 				if (!image && pin && !readSmall) handle = await openArtifactFile(artifactPath);
 				if (!image && !handle) return false;
 				const fileStat = handle && (await handle.stat({ bigint: true }));
-				if (fileStat) diskStat = fileStat;
-				if (
-					(image && image.length !== reference.size) ||
-					(fileStat && (!fileStat.isFile() || fileStat.size !== BigInt(reference.size)))
-				)
-					throw new Error("artifact integrity check failed: length");
+				if (fileStat) {
+					diskStat = fileStat;
+					if (!fileStat.isFile() || fileStat.size !== BigInt(reference.size))
+						throw new Error("artifact integrity check failed: length");
+				}
 				let inMemory = false;
 				let sealedStat: BigIntStats | undefined;
-				if (image) {
-					if (!digestVerified && (await sha256DigestAsync(image)) !== reference.digest)
-						throw new Error(`artifact integrity check failed for ${reference.digest}`);
-				} else {
+				if (!image) {
 					const sealed = await this.sealToImage({ handle: handle!, size: reference.size, digest: reference.digest }, signal);
 					await handle?.close();
 					handle = sealed.handle;
@@ -1114,35 +1097,38 @@ export class ProvenanceCertificateStore {
 		}
 		return out;
 	}
-	private async queryValuesByIds(
+	private async queryChunkedWithBudgetSplit<Row>(
+		ids: readonly Sha256Digest[],
+		batchSize: number,
+		runChunk: (chunk: readonly Sha256Digest[]) => Promise<readonly Row[]>,
+		onSingleOverflow?: (id: Sha256Digest) => Promise<readonly Row[]>,
+	): Promise<Row[]> {
+		if (!ids.length) return [];
+		const exec = async (chunk: readonly Sha256Digest[]): Promise<readonly Row[]> => {
+			try { return await runChunk(chunk); }
+			catch (error) {
+				if (error instanceof Error && error.message.includes("SQLite read result budget exceeded")) {
+					if (chunk.length === 1 && onSingleOverflow) return onSingleOverflow(chunk[0]!);
+					if (chunk.length > 1) {
+						const mid = Math.ceil(chunk.length / 2);
+						return [...(await exec(chunk.slice(0, mid))), ...(await exec(chunk.slice(mid)))];
+					}
+				}
+				throw error;
+			}
+		};
+		const all: Row[] = [];
+		for (let i = 0; i < ids.length; i += batchSize) all.push(...(await exec(ids.slice(i, i + batchSize))));
+		return all;
+	}
+	private queryValuesByIds(
 		table: "certificates" | "dependency_sets",
 		ids: readonly Sha256Digest[],
 		signal?: AbortSignal,
 	): Promise<Record<string, SQLOutputValue>[]> {
-		if (!ids.length) return [];
-		if (ids.length > 500) {
-			const results: Record<string, SQLOutputValue>[] = [];
-			for (let i = 0; i < ids.length; i += 500) {
-				results.push(...(await this.queryValuesByIds(table, ids.slice(i, i + 500), signal)));
-			}
-			return results;
-		}
-		try {
-			return await this.query(
-				`SELECT id, value FROM ${table} WHERE id IN (${ids.map(() => "?").join(", ")})`,
-				[...ids],
-				signal,
-			);
-		} catch (error) {
-			if (error instanceof Error && error.message.includes("SQLite read result budget exceeded") && ids.length > 1) {
-				const mid = Math.ceil(ids.length / 2);
-				return [
-					...(await this.queryValuesByIds(table, ids.slice(0, mid), signal)),
-					...(await this.queryValuesByIds(table, ids.slice(mid), signal)),
-				];
-			}
-			throw error;
-		}
+		return this.queryChunkedWithBudgetSplit(ids, 500, (chunk) =>
+			this.query(`SELECT id, value FROM ${table} WHERE id IN (${chunk.map(() => "?").join(", ")})`, [...chunk], signal),
+		);
 	}
 	private async loadEvidenceNodes(
 		ids: readonly Sha256Digest[],
@@ -1408,40 +1394,31 @@ export class ProvenanceCertificateStore {
 			}
 			return [id, this.touchInputEntrySummary(id, summary)] as const;
 		};
-		const loadChunk = async (chunk: readonly Sha256Digest[]): Promise<readonly (readonly [Sha256Digest, readonly (readonly [string, string, boolean])[]])[]> => {
-			if (!chunk.length) return [];
-			let rows: Record<string, SQLOutputValue>[];
-			try {
-				rows = await this.query(summarySql, [JSON.stringify(chunk)], signal);
-			} catch (error) {
-				if (error instanceof Error && error.message.includes("SQLite read result budget exceeded")) {
-					if (chunk.length === 1) return [await loadSingleSliced(chunk[0]!)];
-					const mid = Math.ceil(chunk.length / 2);
-					return [...(await loadChunk(chunk.slice(0, mid))), ...(await loadChunk(chunk.slice(mid)))];
-				}
-				throw error;
-			}
-			const results: [Sha256Digest, readonly (readonly [string, string, boolean])[]][] = [];
-			for (const row of rows) {
-				if (!isSha256Digest(row.id)) continue;
-				const summary: (readonly [string, string, boolean])[] = [];
-				if (typeof row.entries === "string" && row.entries !== "[]") {
-					try {
-						const parsed = JSON.parse(row.entries) as unknown;
-						if (Array.isArray(parsed))
-							for (const item of parsed)
-								if (Array.isArray(item) && typeof item[0] === "string")
-									summary.push([item[0], typeof item[1] === "string" ? item[1] : "", item[2] === 1]);
-					} catch { /* Keep an empty summary for malformed entry projections. */ }
-				}
-				results.push([row.id, this.touchInputEntrySummary(row.id, summary)]);
-			}
-			return results;
-		};
 		const batchSize = Math.max(1, Math.min(ids.length, Math.floor(this.maxReadBytes / 512)));
-		const all: (readonly [Sha256Digest, readonly (readonly [string, string, boolean])[]])[] = [];
-		for (let offset = 0; offset < ids.length; offset += batchSize) all.push(...(await loadChunk(ids.slice(offset, offset + batchSize))));
-		return all;
+		return this.queryChunkedWithBudgetSplit(
+			ids,
+			batchSize,
+			async (chunk) => {
+				const rows = await this.query(summarySql, [JSON.stringify(chunk)], signal);
+				const results: [Sha256Digest, readonly (readonly [string, string, boolean])[]][] = [];
+				for (const row of rows) {
+					if (!isSha256Digest(row.id)) continue;
+					const summary: (readonly [string, string, boolean])[] = [];
+					if (typeof row.entries === "string" && row.entries !== "[]") {
+						try {
+							const parsed = JSON.parse(row.entries) as unknown;
+							if (Array.isArray(parsed))
+								for (const item of parsed)
+									if (Array.isArray(item) && typeof item[0] === "string")
+										summary.push([item[0], typeof item[1] === "string" ? item[1] : "", item[2] === 1]);
+						} catch { /* Keep an empty summary for malformed entry projections. */ }
+					}
+					results.push([row.id, this.touchInputEntrySummary(row.id, summary)]);
+				}
+				return results;
+			},
+			async (id) => [await loadSingleSliced(id)],
+		);
 	}
 	/** One read snapshot supplies path hints for a whole resource query, filtering by path before capping at limit. */
 	async inputPathIndex(root: string, limit: number, signal: AbortSignal, drain = true) {
@@ -2692,10 +2669,29 @@ async function readOptional(
 	await using file = await openArtifactFile(target, readView);
 	return file && (await readArtifactRange(file, Buffer.allocUnsafe(size + 1), 0, signal, false));
 }
-async function verifyArtifact(reference: ArtifactReference, bytes?: Buffer): Promise<Buffer | undefined> {
-	if (bytes && (bytes.byteLength !== reference.size || (await sha256DigestAsync(bytes)) !== reference.digest))
+async function loadVerifiedSmallArtifact(
+	target: string,
+	reference: ArtifactReference,
+	signal?: AbortSignal,
+	syncFast = false,
+	withStat = false,
+): Promise<{ readonly bytes: Buffer; readonly stat?: BigIntStats } | undefined> {
+	if (syncFast && process.platform === "linux") {
+		const loaded = readSmallArtifactSync(target, reference.size, reference.digest);
+		return loaded ? { bytes: loaded.bytes, stat: loaded.stat } : undefined;
+	}
+	let stat: BigIntStats | undefined;
+	const bytes = withStat
+		? await withFilesystemReadView(undefined, async (view) => {
+				stat = await view.stat(target, true).catch(() => undefined);
+				return readOptional(target, reference.size, signal, view);
+			})
+		: await readOptional(target, reference.size, signal);
+	if (!bytes) return undefined;
+	if (bytes.byteLength !== reference.size) throw new Error("artifact integrity check failed: length");
+	if ((await sha256DigestAsync(bytes)) !== reference.digest)
 		throw new Error(`artifact integrity check failed for ${reference.digest}`);
-	return bytes;
+	return { bytes, stat };
 }
 const SQLITE_ROW_OVERHEAD_BYTES = 32;
 const SQLITE_SCALAR_BYTES = 8;

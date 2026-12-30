@@ -2611,6 +2611,23 @@ test(
 			beforeMode: 0o644, beforeModified: "1000", afterMode: 0o644, afterModified: "2000",
 		}], proj);
 		expect(goodInPlaceDiff.complete).toBe(true);
+		// Gap 1A invariant: renaming existing B over same-content A (`mv b.bin a.bin`) inherits B's object and MUST NOT be encoded as replace_metadata.
+		const snapRenameBefore = {
+			root,
+			entries: new Map<string, any>([["", rootEntry], ["a.bin", mkStructFile("1:100", 0o644, "1000")], ["b.bin", mkStructFile("1:200", 0o644, "1000")]]),
+			complete: true,
+		};
+		const snapRenameAfter = {
+			root,
+			entries: new Map<string, any>([["", rootEntry], ["a.bin", mkStructFile("1:200", 0o644, "1000")]]),
+			complete: true,
+		};
+		const badInheritedReplace = diffWorkspaceStructures(snapRenameBefore, snapRenameAfter, [
+			{ relativePath: "a.bin", operation: "replace_metadata", contentDigest: digest, contentSize: payload.byteLength, beforeMode: 0o644, beforeModified: "1000", afterMode: 0o644, afterModified: "1000" },
+			{ relativePath: "b.bin", before: payload, beforeMode: 0o644 },
+		], proj);
+		expect(badInheritedReplace.complete).toBe(false);
+		expect(badInheritedReplace.reason).toBe("delta_metadata_object:a.bin");
 
 		const roBefore = lstatSync(roFile, { bigint: true });
 		const zeroBefore = lstatSync(zeroFile, { bigint: true });
@@ -2762,9 +2779,19 @@ test(
 			expect(await idx.collectPrivateInPlaceProof([w, w2])).toBeUndefined();
 		}
 
-		// 4. End-to-end speculative bash: in-place touch/chmod prove set_metadata (preserving st_ino); direct mv proves replace_metadata (new st_ino); all store 0 CAS blobs.
+		// 4. End-to-end speculative bash: in-place touch/chmod prove set_metadata (preserving st_ino);
+		// Gap 1B: same-content + same-mode + same-mtime `cp -p && mv` still emits replace_metadata (new st_ino);
+		// Gap 1A: workspace `mv ws-b.bin ws-a.bin` (identical content) preserves ws-b.bin's exact st_ino via object inheritance.
 		await chmod(roFile, 0o644);
 		await using fixture = disposable(await createLinuxProcessBenchmark("pi-meta-e2e-", "overlayfs", {}, os.homedir()));
+		const wsFileA = path.join(fixture.workspace, "ws-a.bin");
+		const wsFileB = path.join(fixture.workspace, "ws-b.bin");
+		await writeFile(wsFileA, payload);
+		await writeFile(wsFileB, payload);
+		await utimes(wsFileA, new Date(1_700_000_000_000), new Date(1_700_000_000_000));
+		await utimes(wsFileB, new Date(1_700_000_000_000), new Date(1_700_000_000_000));
+		const wsBeforeA = lstatSync(wsFileA, { bigint: true });
+		const wsBeforeB = lstatSync(wsFileB, { bigint: true });
 		const extBefore1 = lstatSync(extFile1, { bigint: true });
 		const extBefore2 = lstatSync(extFile2, { bigint: true });
 		const extBefore3 = lstatSync(extFile3, { bigint: true });
@@ -2778,7 +2805,8 @@ test(
 				command: [
 					`touch -d @1700005555 ${JSON.stringify(extFile1)}`,
 					`chmod 0640 ${JSON.stringify(extFile2)}`,
-					`cp ${JSON.stringify(extFile3)} ${JSON.stringify(tmp3)} && mv ${JSON.stringify(tmp3)} ${JSON.stringify(extFile3)}`,
+					`cp -p ${JSON.stringify(extFile3)} ${JSON.stringify(tmp3)} && mv ${JSON.stringify(tmp3)} ${JSON.stringify(extFile3)}`,
+					`mv ws-b.bin ws-a.bin`,
 				].join(" && "),
 			};
 			const action = PI_ACTION_SEMANTICS.buildKey("bash", args, fixture.workspace, "meta-e2e", {
@@ -2797,12 +2825,18 @@ test(
 				await branch.dispose();
 			}
 		});
+		const wsAfterA = lstatSync(wsFileA, { bigint: true });
+		expect(existsSync(wsFileB)).toBe(false);
+		expect(wsAfterA.ino).toBe(wsBeforeB.ino);
+		expect(wsAfterA.ino).not.toBe(wsBeforeA.ino);
 		const extAfter1 = lstatSync(extFile1, { bigint: true });
 		const extAfter2 = lstatSync(extFile2, { bigint: true });
 		const extAfter3 = lstatSync(extFile3, { bigint: true });
 		expect(extAfter1.ino).toBe(extBefore1.ino);
 		expect(extAfter2.ino).toBe(extBefore2.ino);
 		expect(extAfter3.ino).not.toBe(extBefore3.ino);
+		expect(extAfter3.mtimeNs).toBe(extBefore3.mtimeNs);
+		expect(Number(extAfter3.mode & 0o777n)).toBe(Number(extBefore3.mode & 0o777n));
 		expect(extAfter1.mtimeNs).toBe(1700005555000000000n);
 		expect(Number(extAfter2.mode & 0o777n)).toBe(0o640);
 		for (const f of [extFile1, extFile2, extFile3]) {
@@ -2826,3 +2860,131 @@ test(
 		}
 	},
 );
+
+test(
+	"writing child in a pipeline publishes its standalone certificate and replays across different pipeline consumers",
+	{ timeout: 60_000 },
+	async () => {
+		await using fixture = disposable(await createLinuxProcessBenchmark("pi-pipe-child-", "overlayfs", {}, os.homedir()));
+		await fixture.write(
+			"writer.py",
+			[
+				"import pathlib, sys",
+				"pathlib.Path('artifact.out').write_text('built-once\\n')",
+				"sys.stdout.write('line1\\nerror: match\\nline3\\n')",
+				"sys.exit(0)",
+			].join("\n") + "\n",
+		);
+		const { executionFingerprint } = await fixture.prepare();
+		const cfg = resolveSpeculativeConfig({
+			processReuse: { replayAcceptedTaints: ["clock", "random", "pid_observation", "descriptor_observation", "confinement_observation"] },
+		});
+		await withSpeculativeConfig(cfg, async () => {
+			// Speculative pipeline where the consumer outlives the writer child (`sleep 0.05` stays alive while writer.py seals).
+			const specArgs = { command: "python3 writer.py 2>&1 | (cat; sleep 0.05)" };
+			const action = PI_ACTION_SEMANTICS.buildKey("bash", specArgs, fixture.workspace, "pipe-child", {
+				fingerprint: executionFingerprint,
+				context: fixture.invocation(specArgs),
+			})!;
+			const branch = await fixture.world.speculation.execute({
+				cwd: fixture.workspace, tool: fixture.tool, toolName: "bash", args: specArgs, action, callID: "pipe-1",
+				signal: new AbortController().signal, executionScope: { sessionID: "pipe-child", turnID: "1" },
+			});
+			try {
+				const v = await branch.validate!();
+				expect(v.status, JSON.stringify(v)).toBe("valid");
+			} finally {
+				await branch.dispose();
+			}
+			// Actor runs the SAME writing child with a DIFFERENT pipeline consumer (`grep error`); must replay the child certificate.
+			const result = await fixture.tool.execute("actor-pipe", { command: "python3 writer.py 2>&1 | grep error" });
+			expect(textOutput(result)).toContain("error: match");
+			expect(fixture.backend.actorMetrics().hits).toBeGreaterThanOrEqual(1);
+			expect(await fixture.read("artifact.out")).toBe("built-once\n");
+		});
+	},
+);
+
+test("SessionWriteIndex prunes settled directory renames and open/dropped spans in O(active)", async () => {
+	const root = "/tmp/pi-swi-prune";
+	const entries = new Map<string, any>([[ "", { kind: "directory" } ], [ "target.txt", { kind: "file" } ]]);
+	const histWrites: any[] = [];
+	const N = 10_000;
+	for (let i = 0; i < N; i++) {
+		const d1 = `hist/d${i}`;
+		const d2 = `hist/d${i}_new`;
+		entries.set(d1, { kind: "directory" });
+		histWrites.push({
+			at: 10,
+			endAt: 20,
+			opened: false,
+			naming: "rename",
+			paths: [`${root}/${d1}`, `${root}/${d2}`],
+			followFinal: [false, false],
+		});
+	}
+	const snap: any = { root, entries, complete: true };
+	const idx = new SessionWriteIndex({ sandboxRoot: root, sourceRoot: root, initialStructure: snap });
+	const histWriter: any = { id: "hist", owner: "s", order: 0, startedAt: 1, endedAt: 30, pid: 1 };
+	idx.register(histWriter, histWrites);
+
+	const emptyNames = new Set<string>();
+	let walkCalls = 0;
+	const makeCheck = (from: number, maxDeadline: number): any => ({
+		from,
+		maxDeadline,
+		pathDeadlines: new Map([["target.txt", maxDeadline]]),
+		directoryDeadlines: new Map([["", maxDeadline]]),
+		before: snap,
+		after: snap,
+		changedSymlinks: emptyNames,
+		changedDirs: emptyNames,
+		ownWrites: [],
+		ownNamingState: { symlinkMutated: emptyNames, dirRenamed: emptyNames },
+		walkBothEndpoints: (raw: string) => {
+			walkCalls++;
+			return { wBefore: {}, wAfter: {}, unprovable: false, resolved: [raw] };
+		},
+		collectIntervalNamingMutations: () => ({ symlinkMutated: emptyNames, dirRenamed: emptyNames }),
+	});
+
+	// 1. All 10,000 historical renames settled at t=20; queries at [100, 110] must fast-exit in O(1).
+	const t0 = performance.now();
+	for (let q = 0; q < 50; q++) {
+		expect(await idx.hasWorkspaceInterference(new Set(["self"]), "s", new Set(), 100, makeCheck(100, 110))).toBe(false);
+	}
+	expect(walkCalls).toBe(0);
+
+	// 2. Add 1 active open write on an unrelated file; must still ignore all 10,000 settled renames via subMax/allNaming.
+	const openWrite: any = { at: 105, opened: true, pid: 2, paths: [`${root}/other/file.txt`], followFinal: [true] };
+	const activeWriter: any = { id: "active", owner: "s", order: 1, startedAt: 100, pid: 2 };
+	idx.register(activeWriter, [openWrite]);
+	for (let q = 0; q < 50; q++) {
+		expect(await idx.hasWorkspaceInterference(new Set(["self"]), "s", new Set(), 100, makeCheck(100, 110))).toBe(false);
+	}
+	expect(walkCalls).toBe(0);
+	expect(performance.now() - t0).toBeLessThan(250);
+
+	// 3. Open write on target.txt is caught while open, then pruned once closed before next interval.
+	const targetOpen: any = { at: 105, opened: true, pid: 3, paths: [`${root}/target.txt`], followFinal: [true] };
+	const wTarget: any = { id: "target", owner: "s", order: 2, startedAt: 100, pid: 3 };
+	idx.register(wTarget, [targetOpen]);
+	expect(await idx.hasWorkspaceInterference(new Set(["self"]), "s", new Set(), 100, makeCheck(100, 110))).toBe(true);
+	expect(await idx.hasWorkspaceInterference(new Set(["self"]), "s", new Set(), 200, makeCheck(200, 210))).toBe(true);
+	idx.closeOpenedWrites([targetOpen], 100, 120);
+	expect(await idx.hasWorkspaceInterference(new Set(["self"]), "s", new Set(), 200, makeCheck(200, 210))).toBe(false);
+	expect(await idx.hasWorkspaceInterference(new Set(["self"]), "s", new Set(), 100, makeCheck(100, 110))).toBe(true);
+
+	// 4. Unregistering an active writer releases its open span counters cleanly so wsTrie returns to subOpen === 0.
+	idx.unregister(activeWriter, true);
+	expect(await idx.hasWorkspaceInterference(new Set(["self"]), "s", new Set(), 200, makeCheck(200, 210))).toBe(false);
+
+	// 5. settleWrites drops old open spans before re-ingesting closed writes.
+	const settleOpen: any = { at: 300, opened: true, pid: 4, paths: [`${root}/target.txt`], followFinal: [true] };
+	const wSettle: any = { id: "settle", owner: "s", order: 3, startedAt: 300, pid: 4 };
+	idx.register(wSettle, [settleOpen]);
+	expect(await idx.hasWorkspaceInterference(new Set(["self"]), "s", new Set(), 400, makeCheck(400, 410))).toBe(true);
+	idx.settleWrites(wSettle, [{ at: 300, endAt: 310, opened: false, pid: 4, paths: [`${root}/target.txt`], followFinal: [true] }]);
+	expect(await idx.hasWorkspaceInterference(new Set(["self"]), "s", new Set(), 400, makeCheck(400, 410))).toBe(false);
+	expect(await idx.hasWorkspaceInterference(new Set(["self"]), "s", new Set(), 300, makeCheck(300, 310))).toBe(true);
+});

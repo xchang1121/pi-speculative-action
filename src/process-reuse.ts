@@ -915,15 +915,21 @@ async function validateDependenciesInView(
 		}
 	};
 	let occupiedPorts: ReadonlySet<number> | undefined;
+	const makeSymlinkDep = (pathStr: string, target: string): DynamicDependency =>
+		({ kind: "symlink", path: pathStr, target, targetDigest: sha256Digest(target) });
+	const makeLockDep = (pathStr: string, stat: BigIntStats, exclusive: boolean): DynamicDependency | undefined =>
+		stat.isFile() && !isFileLockHeldSync(stat, exclusive) ? { kind: "lock", path: pathStr, exclusive } : undefined;
+	const classifyLeafError = (expected: DynamicDependency, error: unknown): string | undefined =>
+		missing(error) ||
+		(error instanceof Error &&
+			((expected.kind === "directory" && error.message === "not_directory") ||
+				(expected.kind === "file" && error.message === "not_regular_file") ||
+				(expected.kind === "symlink" && error.message === "not_symlink")))
+			? undefined
+			: `validation_error:${expected.path}:${errorMessage(error)}`;
 	const trySyncExpected = (
 		expected: DynamicDependency,
-	):
-		| {
-				readonly value: DynamicDependency | string | undefined;
-				readonly physicalPath?: string;
-				readonly proof?: ValidatedPathProof;
-		  }
-		| undefined => {
+	): { readonly value: DynamicDependency | string | undefined; readonly physicalPath?: string; readonly proof?: ValidatedPathProof } | undefined => {
 		if (expected.kind === "free_port") {
 			return {
 				physicalPath: expected.path,
@@ -936,77 +942,50 @@ async function validateDependenciesInView(
 		if (!physicalPath) return { value: `path_unmapped:${expected.path}` };
 		const view = readView(physicalPath);
 		if (!view.isNativeFastStat && process.platform !== "linux") return undefined;
-		if (expected.kind === "absence" && expected.parentEntriesDigest !== undefined) return undefined;
-		if (expected.kind === "file" && expected.aliases) return undefined;
+		if ((expected.kind === "absence" && expected.parentEntriesDigest !== undefined) || (expected.kind === "file" && expected.aliases))
+			return undefined;
 		const shareable = isDirectHostTarget(expected.path, physicalPath);
 		const needProof = needProofFor(shareable);
 		const follow = expected.kind === "metadata" ? expected.followSymlinks : false;
 		const st = readStatSync(view, physicalPath, expected, follow, shareable);
 		if (!st) return undefined;
 		if (!st.ok) {
-			const proof =
-				expected.kind === "absence" && st.value === undefined && needProof
-					? buildAbsenceProof(physicalPath)
-					: undefined;
+			const absentOk = expected.kind === "absence" && st.value === undefined;
+			const proof = absentOk && needProof ? buildAbsenceProof(physicalPath) : undefined;
 			recordValidatedProof(physicalPath, proof);
-			return {
-				physicalPath,
-				proof,
-				value: expected.kind === "absence" && st.value === undefined
-					? { kind: "absence", path: expected.path }
-					: st.value,
-			};
+			return { physicalPath, proof, value: absentOk ? { kind: "absence", path: expected.path } : st.value };
 		}
-		const withSyncProof = (followLeaf: boolean) => {
+		const finish = (value: DynamicDependency | undefined, followLeaf = false) => {
 			const proof = needProof ? (st.proof ?? buildObjectProof(physicalPath, st.stat, followLeaf, st.resolvedPath)) : undefined;
 			recordValidatedProof(physicalPath, proof);
-			return proof;
+			return { physicalPath, proof, value };
 		};
-		if (expected.kind === "symlink") {
-			if (!st.stat.isSymbolicLink()) return { physicalPath, value: undefined };
-			let target: string | undefined;
-			try { target = view.readlinkSync(physicalPath); }
-			catch (error) { return { physicalPath, value: missing(error) ? undefined : `validation_error:${expected.path}:${errorMessage(error)}` }; }
-			if (target === undefined) return undefined;
-			const proof = withSyncProof(false);
-			return { physicalPath, proof, value: { kind: "symlink", path: expected.path, target, targetDigest: sha256Digest(target) } };
+		switch (expected.kind) {
+			case "symlink": {
+				if (!st.stat.isSymbolicLink()) return { physicalPath, value: undefined };
+				let target: string | undefined;
+				try { target = view.readlinkSync(physicalPath); }
+				catch (error) { return { physicalPath, value: classifyLeafError(expected, error) }; }
+				return target === undefined ? undefined : finish(makeSymlinkDep(expected.path, target));
+			}
+			case "lock":
+				return finish(makeLockDep(expected.path, st.stat, expected.exclusive));
+			case "metadata":
+				return finish(buildMetadataDependency(expected.path, expected.followSymlinks, st.stat, expected.fields), follow);
+			case "absence":
+				return { physicalPath, value: undefined };
+			case "file": {
+				if (!st.stat.isFile() || Number(st.stat.size) > maxBytes) return undefined;
+				const cached = cachedCapture(st.stat, physicalPath);
+				return cached ? finish(buildFileDependency(expected.path, expected.role, `sha256:${cached.hash}`, st.stat, expected.metadataDigest !== undefined)) : undefined;
+			}
+			case "directory": {
+				if (!st.stat.isDirectory()) return undefined;
+				const listed = expected.entriesDigest !== undefined;
+				const entries = listed ? (cachedDirectoryEntries(st.stat, physicalPath) ?? view.directoryEntriesSync(physicalPath)) : undefined;
+				return listed && !entries ? undefined : finish(buildDirectoryDependency(expected.path, st.stat, entries, expected.metadataDigest !== undefined, expected.excludedEntries));
+			}
 		}
-		if (expected.kind === "lock") {
-			const proof = withSyncProof(false);
-			return {
-				physicalPath,
-				proof,
-				value: st.stat.isFile() && !isFileLockHeldSync(st.stat, expected.exclusive)
-					? { kind: "lock", path: expected.path, exclusive: expected.exclusive }
-					: undefined,
-			};
-		}
-		if (expected.kind === "metadata") {
-			const proof = withSyncProof(follow);
-			return { physicalPath, proof, value: buildMetadataDependency(expected.path, expected.followSymlinks, st.stat, expected.fields) };
-		}
-		if (expected.kind === "absence") return { physicalPath, value: undefined };
-		if (expected.kind === "file") {
-			if (!st.stat.isFile() || Number(st.stat.size) > maxBytes) return undefined;
-			const cached = cachedCapture(st.stat, physicalPath);
-			if (!cached) return undefined;
-			const proof = withSyncProof(false);
-			return {
-				physicalPath,
-				proof,
-				value: buildFileDependency(expected.path, expected.role, `sha256:${cached.hash}`, st.stat, expected.metadataDigest !== undefined),
-			};
-		}
-		if (!st.stat.isDirectory()) return undefined;
-		const listed = expected.entriesDigest !== undefined;
-		const entries = listed ? (cachedDirectoryEntries(st.stat, physicalPath) ?? view.directoryEntriesSync(physicalPath)) : undefined;
-		if (listed && !entries) return undefined;
-		const proof = withSyncProof(false);
-		return {
-			physicalPath,
-			proof,
-			value: buildDirectoryDependency(expected.path, st.stat, entries, expected.metadataDigest !== undefined, expected.excludedEntries),
-		};
 	};
 	const staleResult = (
 		expected: DynamicDependency,
@@ -1182,7 +1161,7 @@ async function validateDependenciesInView(
 								const { info, link: target } = await captureFilesystemEntry(physicalPath, undefined, view);
 								if (target === undefined) throw new Error("not_symlink");
 								onStat?.(physicalPath, info, false);
-								result = { kind: "symlink", path: expected.path, target, targetDigest: sha256Digest(target) };
+								result = makeSymlinkDep(expected.path, target);
 								break;
 							}
 							case "metadata": {
@@ -1194,23 +1173,14 @@ async function validateDependenciesInView(
 							case "lock": {
 								const info = await view.stat(physicalPath);
 								onStat?.(physicalPath, info, false);
-								result = info.isFile() && !isFileLockHeldSync(info, expected.exclusive)
-									? { kind: "lock", path: expected.path, exclusive: expected.exclusive }
-									: undefined;
+								result = makeLockDep(expected.path, info, expected.exclusive);
 								break;
 							}
 						}
 					}
 				} catch (error) {
 					context.signal?.throwIfAborted();
-					result =
-						missing(error) ||
-						(error instanceof Error &&
-							((expected.kind === "directory" && error.message === "not_directory") ||
-								(expected.kind === "file" && error.message === "not_regular_file") ||
-								(expected.kind === "symlink" && error.message === "not_symlink")))
-							? undefined
-							: `validation_error:${expected.path}:${errorMessage(error)}`;
+					result = classifyLeafError(expected, error);
 				}
 				if (scope && !context.signal?.aborted) recordObserved(dependencyObservationKey(expected), expected, result, physicalPath, capturedProof);
 				recordLeafOutcome(expected, result, "async_capture");
