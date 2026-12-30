@@ -1,10 +1,11 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, lstatSync, type BigIntStats } from "node:fs";
-import { appendFile, chmod, mkdir, mkdtemp, open, readFile, rm, symlink, unlink, utimes, writeFile } from "node:fs/promises";
+import { appendFile, chmod, mkdir, mkdtemp, open, readFile, rename, rm, symlink, unlink, utimes, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { afterEach, expect, onTestFinished, test, vi } from "vitest";
 import { resolveSpeculativeConfig, withSpeculativeConfig } from "../src/config-schema.ts";
 import { sha256Digest } from "../src/process-reuse.ts";
+import { monotonicMs } from "../src/primitives.ts";
 import {
 	cachedCapture,
 	captureFileDigest,
@@ -2987,4 +2988,116 @@ test("SessionWriteIndex prunes settled directory renames and open/dropped spans 
 	idx.settleWrites(wSettle, [{ at: 300, endAt: 310, opened: false, pid: 4, paths: [`${root}/target.txt`], followFinal: [true] }]);
 	expect(await idx.hasWorkspaceInterference(new Set(["self"]), "s", new Set(), 400, makeCheck(400, 410))).toBe(false);
 	expect(await idx.hasWorkspaceInterference(new Set(["self"]), "s", new Set(), 300, makeCheck(300, 310))).toBe(true);
+});
+
+test("monotonic trace, transaction boundary, and SessionWriteIndex reject post-exit foreign rename across wall-clock jumps", async () => {
+	const realDateNow = Date.now;
+	let wallOffsetMs = 0;
+	const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => realDateNow() + wallOffsetMs);
+	try {
+		for (const jumpMs of [0, 150, 1400, -500]) {
+			wallOffsetMs = 0;
+			const root = await mkdtemp(path.join(os.tmpdir(), "pi-mono-clock-"));
+			const storeRoot = await mkdtemp(path.join(os.tmpdir(), "pi-mono-store-"));
+			onTestFinished(async () => {
+				await rm(root, { recursive: true, force: true });
+				await rm(storeRoot, { recursive: true, force: true });
+			});
+			await writeFile(path.join(root, "out.txt"), "v0\n");
+			await using store = disposable(new ProvenanceCertificateStore(storeRoot));
+			await using sandbox = disposable(new WorkspaceSandboxService(store));
+
+			await sandbox.withWorkspace(root, async (ws) => {
+				// 1. Initialize trace parser BEFORE the wall-clock jump (simulating long session before NTP/Hyper-V step).
+				const frames: Buffer[] = [];
+				const native = executionRecords(() => frames.splice(0));
+				const tail = traceTail(native, ws.sandboxRoot);
+				onTestFinished(() => tail[Symbol.asyncDispose]());
+				let seqId = 0;
+				const emitFrame = (kind: number, key: number, data: Buffer, pid: number, ktimeNs = process.hrtime.bigint()) => {
+					const record = Buffer.alloc((48 + data.length + 7) & ~7);
+					record.writeBigUInt64LE(1n);
+					record.writeBigUInt64LE(BigInt(pid), 8);
+					record.writeBigUInt64LE(ktimeNs, 16);
+					record.writeBigUInt64LE(BigInt(key), 24);
+					record.writeBigUInt64LE(BigInt(kind), 32);
+					record.writeUInt32LE(data.length, 40);
+					data.copy(record, 48);
+					frames.push(record);
+				};
+				const emitCall = (nr: number, args: number[], paths: string[], pid: number) => {
+					const key = ++seqId;
+					const data = Buffer.alloc(104);
+					data.writeUInt32LE(nr);
+					args.forEach((arg, i) => data.writeBigInt64LE(BigInt(arg), 8 + 8 * i));
+					emitFrame(16, key, data, pid);
+					paths.forEach((p, i) => emitFrame(17 + i, key, Buffer.from(p + "\0"), pid));
+					const ret = Buffer.alloc(64);
+					ret.writeBigInt64LE(0n);
+					emitFrame(20, key, ret, pid);
+				};
+
+				const idx = new SessionWriteIndex({ sandboxRoot: ws.sandboxRoot, sourceRoot: ws.sourceRoot });
+				const rootWriter: any = { id: "root", owner: "sess", order: 1, startedAt: monotonicMs(), tail, traceSettled: false };
+				idx.register(rootWriter);
+
+				// 2. Step wall-clock forward (+150ms / +1400ms) or backward (-500ms) AFTER executionRecords initialized!
+				wallOffsetMs = jumpMs;
+
+				const tx = await ws.transactions.begin();
+				const cp = tx.checkpoint!()!;
+
+				// 3. Child (pid 201) writes out.txt and exits.
+				const childStart = monotonicMs();
+				const outPath = path.join(ws.sandboxRoot, "out.txt");
+				const tmpPath = path.join(ws.sandboxRoot, "tmp.txt");
+				await writeFile(outPath, "child-content\n");
+				emitCall(257, [-100, 0, 0o1101], [outPath], 201); // openat O_WRONLY|O_CREAT|O_TRUNC
+				const childEnd = monotonicMs();
+				const childWriter: any = { id: "child", owner: "sess", order: 2, startedAt: childStart, endedAt: childEnd, pid: 201, pids: [201], written: ["out.txt"], traceSettled: true };
+				idx.register(childWriter);
+
+				// 4. Foreign writer (pid 202, same session, live) renames tmp.txt -> out.txt AFTER child exit, before extractInterval.
+				await writeFile(tmpPath, "foreign-content\n");
+				await rename(tmpPath, outPath);
+				emitCall(82, [0, 0], [tmpPath, outPath], 202); // rename
+
+				const excludeChild = new Set(["child"]);
+				const childPids = new Set([201]);
+				const delta = await tx.extractInterval!(cp, async () => ({
+					writes: [{ operands: [{ path: "out.txt", followFinal: true }] }],
+					observed: new Map(),
+					startedAt: childStart,
+					endedAt: childEnd,
+					hasForeignWriters: (from, until) => idx.hasForeignWriters(excludeChild, from, until),
+					interfered: (check) => idx.hasWorkspaceInterference(excludeChild, "sess", childPids, childStart, check),
+				}));
+				expect(delta.complete, `jumpMs=${jumpMs} must reject post-exit foreign rename`).toBe(false);
+				if (!delta.complete) expect(delta.reason).toContain("overlapping_workspace_write");
+
+				// 5. Negative control: clean child write without foreign interference still succeeds under wall-clock jump.
+				const cpClean = tx.checkpoint!()!;
+				const cleanStart = monotonicMs();
+				const cleanPath = path.join(ws.sandboxRoot, "clean.txt");
+				await writeFile(cleanPath, "clean-child\n");
+				emitCall(257, [-100, 0, 0o1101], [cleanPath], 203);
+				const cleanEnd = monotonicMs();
+				const cleanWriter: any = { id: "clean", owner: "sess", order: 3, startedAt: cleanStart, endedAt: cleanEnd, pid: 203, pids: [203], written: ["clean.txt"], traceSettled: true };
+				idx.register(cleanWriter);
+				const cleanDelta = await tx.extractInterval!(cpClean, async () => ({
+					writes: [{ operands: [{ path: "clean.txt", followFinal: true }] }],
+					observed: new Map(),
+					startedAt: cleanStart,
+					endedAt: cleanEnd,
+					hasForeignWriters: (from, until) => idx.hasForeignWriters(new Set(["clean"]), from, until),
+					interfered: (check) => idx.hasWorkspaceInterference(new Set(["clean"]), "sess", new Set([203]), cleanStart, check),
+				}));
+				expect(cleanDelta.complete, `jumpMs=${jumpMs} clean write should succeed`).toBe(true);
+				if (cleanDelta.complete) await cleanDelta.release?.();
+				await tx.abort();
+			});
+		}
+	} finally {
+		nowSpy.mockRestore();
+	}
 });

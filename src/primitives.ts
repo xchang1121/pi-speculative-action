@@ -21,6 +21,8 @@ export function speculativeTempDir(): string {
 export function errorMessage(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
 }
+/** Monotonic milliseconds in the same kernel CLOCK_MONOTONIC domain as eBPF ktime stamps. */
+export const monotonicMs = (): number => Number(process.hrtime.bigint()) / 1e6;
 export function errorDetail(error: unknown): string {
 	return error instanceof Error ? `${error.name}: ${error.message}` : String(error);
 }

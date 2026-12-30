@@ -8,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ArtifactReference, ContentChunkPool } from "../src/content-chunks.ts";
-import { digestObject, filesystemPathKey, sha256Digest, type Sha256Digest } from "../src/primitives.ts";
+import { digestObject, filesystemPathKey, monotonicMs, sha256Digest, type Sha256Digest } from "../src/primitives.ts";
 import { captureFileContent, CONTENT_CHUNK_BYTES, readContent } from "../src/content-chunks.ts";
 import { evaluateResourceQuery, ResourceObjectInputs } from "../src/agent-execution-world.ts";
 import { PI_ACTION_SEMANTICS } from "../src/action-semantics.ts";
@@ -1014,7 +1014,7 @@ linux("retired workspace intervals cannot revive released pins or reclaim anothe
 		await expect(closing.readBefore!("../input", 16)).rejects.toThrow("escapes");
 		const interrupted = await closing.finish(async () => {
 			await closing.abort();
-			return { observed: new Map(), writes: [], endedAt: Date.now(), hasForeignWriters: () => false, interfered: async () => false };
+			return { observed: new Map(), writes: [], endedAt: monotonicMs(), hasForeignWriters: () => false, interfered: async () => false };
 		});
 		expect(interrupted.complete).toBe(false);
 		const next = await ws.transactions.begin();
@@ -1030,7 +1030,7 @@ linux("retired workspace intervals cannot revive released pins or reclaim anothe
 		const lateCp = late.checkpoint!()!;
 		const disposedExtract = await late.extractInterval!(lateCp, async () => {
 			await ws.transactions.dispose();
-			return { observed: new Map(), writes: [], endedAt: Date.now(), hasForeignWriters: () => false, interfered: async () => false };
+			return { observed: new Map(), writes: [], endedAt: monotonicMs(), hasForeignWriters: () => false, interfered: async () => false };
 		});
 		expect(disposedExtract.complete).toBe(false);
 	});
@@ -1058,16 +1058,16 @@ linux("detached child workspace delta survives parent transaction abort and sand
 				endedAt,
 				interfered: () => Promise.resolve(false),
 			});
-			const t0 = Date.now();
+			const t0 = monotonicMs();
 			const cpA = tx.checkpoint!()!;
 			await writeFile(path.join(ws.sandboxRoot, "alpha.txt"), "alpha-v1\n");
-			const t1 = Date.now();
+			const t1 = monotonicMs();
 			detachedA = await tx.extractInterval!(cpA, ownership("alpha.txt", "beta.txt", t0, t1));
 			// Ledger advances on A's fenced settlement; B and C share the advanced checkpoint and coalesce on concurrent exit.
 			const cpBC = tx.checkpoint!()!;
 			await writeFile(path.join(ws.sandboxRoot, "beta.txt"), "beta-v1\n");
 			await writeFile(path.join(ws.sandboxRoot, "gamma.txt"), "gamma-v1\n");
-			const t2 = Date.now();
+			const t2 = monotonicMs();
 			[detachedB, detachedC] = await Promise.all([
 				tx.extractInterval!(cpBC, ownership("beta.txt", "alpha.txt", t1, t2)),
 				tx.extractInterval!(cpBC, ownership("gamma.txt", "alpha.txt", t1, t2)),

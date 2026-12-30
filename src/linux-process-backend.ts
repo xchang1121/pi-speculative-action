@@ -122,6 +122,7 @@ import {
 	isMissing as missing,
 	isNormalizedAbsolutePosix,
 	LayeredMap,
+	monotonicMs,
 	normalizeIndexKey,
 	containsFilesystemPath as pathContains,
 	relativeFilesystemPath,
@@ -825,7 +826,7 @@ export class SessionWriteIndex {
 	}
 	closeOpenedWrites(writes: readonly TracedWrite[], startedAt: number, endedAt: number): void {
 		for (const write of writes) {
-			if (!write.opened || write.pid === undefined || write.at < startedAt - 1 || Math.max(write.at, write.endAt ?? write.at) > endedAt + 1) continue;
+			if (!write.opened || write.pid === undefined || write.at < startedAt || Math.max(write.at, write.endAt ?? write.at) > endedAt) continue;
 			const prev = this.closedAt.get(write);
 			if (prev !== undefined && endedAt >= prev) continue;
 			this.closedAt.set(write, endedAt);
@@ -964,17 +965,16 @@ export class SessionWriteIndex {
 		return false;
 	}
 	hasForeignWriters(excludeSet: ReadonlySet<string>, from: number, until: number): boolean {
-		const fromBound = from - 1, untilBound = until + 1;
 		for (const other of this.writers) {
 			if (excludeSet.has(other.id)) continue;
 			if (other.endedAt !== undefined && other.written !== undefined && other.written.length === 0 && !other.workspaceWrites?.length && (other.replayed || other.observation?.complete === true)) continue;
-			if (other.endedAt === undefined || (other.endedAt >= fromBound && other.startedAt <= untilBound)) return true;
+			if (other.endedAt === undefined || (other.endedAt >= from && other.startedAt <= until)) return true;
 		}
 		return false;
 	}
 	async hasWorkspaceInterference(excludeSet: ReadonlySet<string>, owner: string, ownedPids: ReadonlySet<number>, startedAt: number, check: WorkspaceWriteCheck): Promise<boolean> {
 		if (!check.pathDeadlines?.size && !check.directoryDeadlines?.size) return false;
-		const fromBound = Math.min(startedAt, check.from) - 1, maxBound = check.maxDeadline + 1;
+		const fromBound = Math.min(startedAt, check.from), maxBound = check.maxDeadline;
 		if (await this.syncUnsafe(excludeSet, fromBound, maxBound)) return true;
 		const isForeign = this.isForeign(this.writers, excludeSet, owner, ownedPids);
 		if (scanBucket(this.untrackedWrites, fromBound, maxBound, isForeign, () => true)) return true;
@@ -1063,19 +1063,17 @@ export class SessionWriteIndex {
 		for (const [rel, deadline] of check.pathDeadlines ?? []) {
 			const node = this.findNode(rel);
 			if (!node || !subActive(node)) continue;
-			const bound = deadline + 1;
-			if (!staticSymlinks.has(rel) && !state.symlinkMutated.has(rel) && scanBucket(node.exact, fromBound, bound, isForeign, () => true)) return true;
-			if (node.kids && isFileInInterval(rel) && hasDescWrite(node, bound)) return true;
+			if (!staticSymlinks.has(rel) && !state.symlinkMutated.has(rel) && scanBucket(node.exact, fromBound, deadline, isForeign, () => true)) return true;
+			if (node.kids && isFileInInterval(rel) && hasDescWrite(node, deadline)) return true;
 		}
 		for (const [dir, deadline] of check.directoryDeadlines ?? []) {
 			const node = this.findNode(dir);
 			if (!node || !subActive(node)) continue;
-			const bound = deadline + 1;
-			if (scanBucket(node.childWrites, fromBound, bound, isForeign, (e) => {
+			if (scanBucket(node.childWrites, fromBound, deadline, isForeign, (e) => {
 				const p = e.record.operands[e.slot]!.path;
 				return !(e.followFinal && (staticSymlinks.has(p) || state.symlinkMutated.has(p)));
 			})) return true;
-			for (const child of node.nonLeaf ?? []) if (subActive(child) && isFileInInterval(child.path) && hasDescWrite(child, bound)) return true;
+			for (const child of node.nonLeaf ?? []) if (subActive(child) && isFileInInterval(child.path) && hasDescWrite(child, deadline)) return true;
 		}
 		for (const [write, entry] of candidates) {
 			for (const op of write.operands) {
@@ -1083,10 +1081,10 @@ export class SessionWriteIndex {
 				if (walked.unprovable) return true;
 				for (const rel of walked.resolved) {
 					const pd = check.pathDeadlines?.get(rel);
-					if (pd !== undefined && entry.span.at <= pd + 1) return true;
+					if (pd !== undefined && entry.span.at <= pd) return true;
 					if (check.directoryDeadlines?.size && rel !== "") {
 						const sep = rel.lastIndexOf("/"), dd = check.directoryDeadlines.get(sep < 0 ? "" : rel.slice(0, sep));
-						if (dd !== undefined && entry.span.at <= dd + 1) return true;
+						if (dd !== undefined && entry.span.at <= dd) return true;
 					}
 				}
 			}
@@ -1096,7 +1094,7 @@ export class SessionWriteIndex {
 	async snapshotForeignPrivate(
 		session: Pick<ActiveSession, "mounts" | "privateUpper" | "token">, writers: readonly SessionWriter[], since: number, until: number, owned: readonly SessionWriter[],
 	): Promise<"unsafe" | ((target: string, includeDescendants?: boolean) => boolean) | undefined> {
-		const fromBound = since - 1, untilBound = until + 1, excludeSet = new Set(owned.map((w) => w.id));
+		const fromBound = since, untilBound = until, excludeSet = new Set(owned.map((w) => w.id));
 		const ownedPids = new Set(owned.flatMap((w) => w.pids ?? [])), writerSet = new Set(writers);
 		if (await this.syncUnsafe(excludeSet, fromBound, untilBound, writerSet)) return "unsafe";
 		const isForeignPriv = this.isForeign(writerSet, excludeSet, session.token, ownedPids);
@@ -1768,7 +1766,7 @@ async function snapshotPrivateExit(
 	const foreignPrivateWrites =
 		hasOtherWriters &&
 		(!allUppersEmpty || hasForeignExternal || external.before.size > 0 || observations.some((p) => p.externalWrittenParents?.length))
-			? await session.writeIndex.snapshotForeignPrivate(session, session.task.ownWriters, session.sealing.privateSince ?? 0, interval.until ?? Date.now(), interval.owned)
+			? await session.writeIndex.snapshotForeignPrivate(session, session.task.ownWriters, session.sealing.privateTraceSince ?? 0, interval.until ?? monotonicMs(), interval.owned)
 			: undefined;
 	const movedPrivatePaths: FilesystemPathIndex | null | undefined =
 		[...external.before.values()].some((dep) => dep?.kind === "absence")
@@ -2712,7 +2710,7 @@ export class LinuxProcessReuseBackend {
 				(await this.store.mayHaveCertificates(undefined, request.signal));
 			let ended = began;
 			const coldInspectBudget = speculativeConfig().processReuse.maxActorColdInspections;
-			const monoToPerf = performance.now() - Number(process.hrtime.bigint()) / 1e6;
+			const monoToPerf = performance.now() - monotonicMs();
 			const rootSince = proof.version();
 			const stableDevices = speculativeConfig().processReuse.stableDevices;
 			const deniedPaths = sensitivePaths(this.options.storeRoot, this.options.deniedPaths);
@@ -3315,6 +3313,7 @@ export class LinuxProcessReuseBackend {
 							session.task.computations.push({ ...session.preparation, owned: true });
 						}
 						session.sealing.privateSince ??= Date.now();
+						session.sealing.privateTraceSince ??= monotonicMs();
 						session.sealing.hostSince ??= session.rootWatch.proof.version();
 						await (session.sealing.transaction ??= session.workspace.transactions.begin());
 						return operation();
@@ -3556,6 +3555,7 @@ export class LinuxProcessReuseBackend {
 				pendingOutlet: undefined as (ReservedProcess & { readonly computation: TimelineInterval; readonly writer: SessionWriter }) | undefined,
 				capture: undefined as Promise<WorkspaceTransactionDelta> | undefined,
 				privateSince: undefined as number | undefined,
+				privateTraceSince: undefined as number | undefined,
 				hostSince: undefined as bigint | undefined,
 			},
 			onRetryAfterDelivery: input.onRetryAfterDelivery,
@@ -4008,7 +4008,7 @@ export class LinuxProcessReuseBackend {
 							recordProcessDependency(session.task, computation, domain?.pid);
 						};
 						const commit = async (destinations: ReadonlyMap<string, ExecutionPathProjection>) => {
-							const startedAt = Date.now();
+							const startedAt = monotonicMs();
 							const external: string[] = [], written: string[] = [];
 							const workspaceWrites: WorkspaceWriteRecord[] = [], writes: TracedWrite[] = [];
 							for (const event of certificate.result.journal) {
@@ -4047,7 +4047,7 @@ export class LinuxProcessReuseBackend {
 									},
 								)
 								.finally(() => {
-									const endedAt = Date.now();
+									const endedAt = monotonicMs();
 									writer.endedAt = endedAt;
 									session.writeIndex.settleWrites(writer, writes.map((write) => ({ ...write, endAt: endedAt })));
 									ownershipSettled.resolve();
@@ -4061,7 +4061,7 @@ export class LinuxProcessReuseBackend {
 							if (domain && !replay.hasEffects && !mounted) {
 								return buildHeldReplayDecision(replay, code, {
 									adopted: () => {
-										const now = Date.now();
+										const now = monotonicMs();
 										registerSessionWriter(session, makeReplayedWriter(now, now, Promise.resolve(), [], [], []));
 										recordAdoptedHit();
 									},
@@ -4558,7 +4558,7 @@ export class LinuxProcessReuseBackend {
 							id: `${session.token}:${requestID}`,
 							owner: session.token,
 							order: ++sessionWriterSequence,
-							startedAt: Date.now(),
+							startedAt: monotonicMs(),
 							ownershipReady: ownershipSettled.promise,
 							...(domain ? { pid: domain.pid } : { tail, traceSettled: false }),
 						};
@@ -4624,8 +4624,8 @@ export class LinuxProcessReuseBackend {
 							const terminated = events?.findLast((event) => event.name === "terminated");
 							const status = terminated?.result;
 							if (status === undefined) throw new Error("process_exit_unproven");
-							const monoToPerf = performance.now() - Number(process.hrtime.bigint()) / 1e6;
-							writer.endedAt = Date.now();
+							const monoToPerf = performance.now() - monotonicMs();
+							writer.endedAt = monotonicMs();
 							terminatedPerfEnd = Math.max(processStarted, Math.min(performance.now(), terminated!.start + monoToPerf));
 							const sig = status & 127;
 							outcome = {
@@ -4676,7 +4676,7 @@ export class LinuxProcessReuseBackend {
 									},
 								)
 								.finally(() => {
-									writer!.endedAt = Date.now();
+									writer!.endedAt = monotonicMs();
 								});
 						}
 						// A retired execution can finish a normal exit, never a termination caused by reclamation.
@@ -4894,7 +4894,7 @@ export class LinuxProcessReuseBackend {
 									const privateInterval: PrivateInterval = { until: own.endedAt, owned: ownedWriters };
 									const external = await privateCommits(
 										session,
-										session.sealing.privateSince ?? own.startedAt,
+										session.sealing.privateSince ?? 0,
 										ownedWriters,
 										privateInterval,
 										sealSignal,
@@ -5008,7 +5008,7 @@ export class LinuxProcessReuseBackend {
 						return { kind: "bypass" };
 					} finally {
 						domain?.lease.detachOwner();
-						if (writer) writer.endedAt ??= Date.now();
+						if (writer) writer.endedAt ??= monotonicMs();
 						resolveOwnership?.();
 						releaseRunning?.();
 						await activeProbe;
@@ -5246,7 +5246,7 @@ export class LinuxProcessReuseBackend {
 			try {
 				for (const channel of usedChannels) await channel.validate();
 				const privateExit = await snapshotPrivateExit(session, observations, effects, external, {
-					until: Date.now(), owned: session.task.ownWriters,
+					until: monotonicMs(), owned: session.task.ownWriters,
 				}, true);
 				const evidence = await captureDependencies(
 					{
@@ -5475,7 +5475,7 @@ export class LinuxProcessReuseBackend {
 												if (!session.task.ownWriters.some(w => w.owner === session.token && w.endedAt !== undefined && w.traceSettled === true &&
 													w.evidence?.complete && w.external?.includes(logical))) return;
 												if (!proof) {
-													privateSince = Date.now();
+													privateSince = monotonicMs();
 													proof = session.rootWatch.proof.snapshot();
 												}
 												if (proof.reason || realpathSync.native(physical) !== physical ||
@@ -8364,7 +8364,7 @@ async function privateCommits(
 	if (!targets.size) return emptyResult({ kind: "complete" });
 	if (targets.size > filesystem.maxTreeEntries)
 		return emptyResult({ kind: "incomplete", reason: "external_effects:snapshot_limit" });
-	if (interval && (await privateInterference(session, targets, session.sealing.privateSince ?? 0, owned))) {
+	if (interval && (await privateInterference(session, targets, session.sealing.privateTraceSince ?? 0, owned))) {
 		return emptyResult({ kind: "incomplete", reason: `external_write:${targets.values().next().value}` });
 	}
 	const maxPrivateFileBytes = session.workspace.contents
@@ -8616,7 +8616,7 @@ async function privateCommits(
 	if (
 		interval &&
 		before.size &&
-		(await privateInterference(session, new Set(before.keys()), session.sealing.privateSince ?? 0, owned))
+		(await privateInterference(session, new Set(before.keys()), session.sealing.privateTraceSince ?? 0, owned))
 	)
 		for (const target of before.keys()) before.set(target, undefined);
 	const unproven = [...before].find(([, dependency]) => !dependency);
@@ -8632,7 +8632,7 @@ async function privateInterference(
 	paths: ReadonlySet<string>,
 	since: number,
 	owned: readonly SessionWriter[] = [],
-	until = Date.now(),
+	until = monotonicMs(),
 ) {
 	const check = await session.writeIndex.snapshotForeignPrivate(session, session.task.ownWriters, since, until, owned);
 	if (!check) return false;

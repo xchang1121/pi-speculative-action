@@ -150,6 +150,7 @@ import {
 	isNormalizedAbsolutePosix,
 	isSafeCount,
 	isSha256Digest,
+	monotonicMs,
 	relativeFilesystemPath,
 	releaseOnce,
 	runDetachedBackground,
@@ -8375,7 +8376,7 @@ async function createWorkspaceTransactionDriver(
 		}
 	}
 	async function sampleBoundary(overlapped = false, eager = !overlapped, quiescent = false, terminal = false) {
-		const finishStartedAt = Date.now();
+		const finishStartedAt = monotonicMs();
 		const settleOverlapped = async (
 			earlier: WorkspaceStructureSnapshot,
 			later: WorkspaceStructureSnapshot,
@@ -8384,24 +8385,24 @@ async function createWorkspaceTransactionDriver(
 			const racing = collectStructureTransitions(earlier, later).paths;
 			fencedMode = "none";
 			await retain(later, false);
-			return { versions, racing, startedAt, finishStartedAt, capturedAt: Date.now(), fenced: false };
+			return { versions, racing, startedAt, finishStartedAt, capturedAt: monotonicMs(), fenced: false };
 		};
 		try {
 			for (let attempt = 0; attempt < speculativeConfig().filesystem.stabilityAttempts; attempt++) {
-				const currentAt = Date.now();
+				const currentAt = monotonicMs();
 				const current = await captureStructure();
 				if (quiescent && terminal) {
 					if (!sameWorkspaceChangeSnapshot(current, versions.snapshot)) {
 						fencedMode = "none";
 						await retain(current, false);
 					}
-					return { versions, racing: [], startedAt: currentAt, finishStartedAt, capturedAt: Date.now(), fenced: fencedMode !== "none" };
+					return { versions, racing: [], startedAt: currentAt, finishStartedAt, capturedAt: monotonicMs(), fenced: fencedMode !== "none" };
 				}
 				const fencedSatisfied = eager ? fencedMode === "eager" : fencedMode !== "none";
 				if (fencedSatisfied && sameWorkspaceChangeSnapshot(current, versions.snapshot))
-					return { versions, racing: [], startedAt: currentAt, finishStartedAt, capturedAt: Date.now(), fenced: true };
+					return { versions, racing: [], startedAt: currentAt, finishStartedAt, capturedAt: monotonicMs(), fenced: true };
 				await advance(current);
-				const checkpointAt = Date.now();
+				const checkpointAt = monotonicMs();
 				const checkpoint = quiescent ? current : await captureStructure();
 				if (!quiescent && !sameWorkspaceChangeSnapshot(current, checkpoint)) {
 					if (overlapped) return await settleOverlapped(current, checkpoint, currentAt);
@@ -8417,12 +8418,12 @@ async function createWorkspaceTransactionDriver(
 					}
 				}
 				fencedMode = eager ? "eager" : "lazy";
-				return { versions, racing: [], startedAt: checkpointAt, finishStartedAt, capturedAt: Date.now(), fenced: true };
+				return { versions, racing: [], startedAt: checkpointAt, finishStartedAt, capturedAt: monotonicMs(), fenced: true };
 			}
 			throw new Error("workspace did not stabilize before transaction execution");
 		} catch (error) {
 			if (!overlapped) throw error;
-			const fallbackAt = Date.now();
+			const fallbackAt = monotonicMs();
 			const current = await captureStructure();
 			await advance(current);
 			return await settleOverlapped(current, await captureStructure(), fallbackAt);

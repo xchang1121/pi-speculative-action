@@ -709,7 +709,6 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 		seenMissingLinksByPid.delete(pid);
 	};
 	const executing = new Map<number, BinaryRecord>();
-	const epoch = Date.now() - Number(process.hrtime.bigint()) / 1e6;
 	let failure: Error | undefined;
 	let domain: bigint | undefined;
 	let activeRead: Promise<void> | undefined;
@@ -841,7 +840,7 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 			pid,
 			start: stamp,
 			order: stamp,
-			at: epoch + stamp,
+			at: stamp,
 			name,
 			layout: 0,
 			args: EMPTY_ARGS,
@@ -863,7 +862,7 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 	) => {
 		record.returned = true;
 		record.order = stamp;
-		record.endAt = Math.max(record.endAt ?? record.at, epoch + stamp);
+		record.endAt = Math.max(record.endAt ?? record.at, stamp);
 		if (active) complete(id, record, processReuse);
 	};
 	const processFrame = (
@@ -949,7 +948,7 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 			const record: BinaryRecord = defer
 				? {
 						pid,
-						at: epoch + stamp,
+						at: stamp,
 						start: stamp,
 						order: journal.length,
 						name,
@@ -1034,7 +1033,7 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 			if (!record.returned && !record.exec && !record.incomplete)
 				record.incomplete = "interrupted_execution_call:" + record.name;
 			record.pending = false;
-			record.endAt = Math.max(record.endAt ?? record.at, epoch + stamp);
+			record.endAt = Math.max(record.endAt ?? record.at, stamp);
 			if (active) {
 				calls.delete(id);
 				const target = deferred.delete(record) ? materialize(record, processReuse) : record;
