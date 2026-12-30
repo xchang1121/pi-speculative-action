@@ -2,7 +2,9 @@
 
 import fs from "node:fs";
 import { readFile } from "node:fs/promises";
+import os from "node:os";
 import { speculativeConfig } from "./config-schema.ts";
+import { sha256Digest } from "./primitives.ts";
 import { ensureNativeFilesystem, nativeFilesystem } from "./process-startup.mjs";
 /** @typedef {import("./provenance-certificate.js").InheritedFileDescriptor["type"]} DescriptorType */
 /** @type {Readonly<Record<string, RegExp>>} */
@@ -271,13 +273,56 @@ function formatCpuList(mask) {
 }
 /**
  * @param {number} pid
+ * @param {typeof nativeFilesystem} [native]
+ * @returns {ProcessSchedulingContext}
+ */
+export function captureProcessSchedulingSync(pid, native = nativeFilesystem) {
+	const root = pid === process.pid ? "/proc/self" : `/proc/${pid}`;
+	const status = fs.readFileSync(`${root}/status`, "utf8");
+	return resolveProcessScheduling(pid, status, native, () => fs.readFileSync(`${root}/stat`, "utf8"));
+}
+/**
+ * @param {number} pid
  * @returns {Promise<ProcessSchedulingContext>}
  */
 export async function captureProcessScheduling(pid) {
 	const native = nativeFilesystem ?? (await ensureNativeFilesystem().catch(() => undefined));
-	const root = pid === process.pid ? "/proc/self" : `/proc/${pid}`;
-	const status = pid === process.pid ? fs.readFileSync("/proc/self/status", "utf8") : await readFile(`${root}/status`, "utf8");
+	if (pid === process.pid) return captureProcessSchedulingSync(pid, native);
+	const root = `/proc/${pid}`;
+	const status = await readFile(`${root}/status`, "utf8");
 	return resolveProcessScheduling(pid, status, native, () => fs.readFileSync(`${root}/stat`, "utf8"));
+}
+/**
+ * Canonical dynamic execution identity of the host process for top-level process computations.
+ * @param {ProcessSchedulingContext} [scheduling]
+ */
+export function captureHostProcessIdentitySync(
+	scheduling = process.platform === "linux" ? forkedProcessScheduling(captureProcessSchedulingSync(process.pid)) : undefined,
+) {
+	return {
+		umask: process.umask(),
+		...(process.platform === "linux" ? { limits: sha256Digest(fs.readFileSync("/proc/self/limits")) } : {}),
+		credentials: {
+			uid: process.getuid?.(),
+			euid: process.geteuid?.(),
+			gid: process.getgid?.(),
+			egid: process.getegid?.(),
+			groups: process.getgroups?.(),
+		},
+		...(scheduling ? { scheduling } : {}),
+		cpuCount: os.availableParallelism(),
+		signals: /** @type {const} */ ("node-default"),
+	};
+}
+/**
+ * Async variant ensuring the Linux native scheduling helper is loaded before sampling.
+ * @param {ProcessSchedulingContext} [scheduling]
+ */
+export async function captureHostProcessIdentity(scheduling) {
+	const resolved =
+		scheduling ??
+		(process.platform === "linux" ? forkedProcessScheduling(await captureProcessScheduling(process.pid)) : undefined);
+	return captureHostProcessIdentitySync(resolved);
 }
 /**
  * @template {{ readonly policy: number, readonly priority: number, readonly nice?: number }} T

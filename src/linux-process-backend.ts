@@ -142,6 +142,8 @@ import type {
 	ProcessSchedulingContext,
 } from "./process-context.mjs";
 import {
+	captureHostProcessIdentity,
+	captureHostProcessIdentitySync,
 	captureProcessContextSync,
 	captureProcessScheduling,
 	checkReplayableDescriptors,
@@ -1480,6 +1482,7 @@ function processComputation(input: ProcessComputationInput, publication: AbortSi
 	const session = {
 		sourceRoot: path.resolve(input.sourceRoot),
 		sourceMounts: readFileSync("/proc/self/mountinfo", "utf8"),
+		hasInvocation: Boolean(input.invocation),
 		publication,
 		lease,
 		release: undefined as (() => Promise<void>) | undefined,
@@ -1492,6 +1495,7 @@ function processComputation(input: ProcessComputationInput, publication: AbortSi
 		onUnadoptable: input.onUnadoptable,
 		metrics: emptyWorldReuseMetrics() as MutableLinuxProcessReuseMetrics,
 		topLevelEvidence: undefined as DynamicDependencyCertificate | undefined,
+		hostIdentityDigest: undefined as Sha256Digest | undefined,
 		sealedProof: undefined as SealedSessionProof | undefined,
 		replayedCommands: new Set<string>(),
 		invalidateReplayedCommand: undefined as ((reason: string) => void) | undefined,
@@ -2285,10 +2289,12 @@ export class LinuxProcessReuseBackend {
 		environment = definedProcessEnvironment(request.environment), scheduling?: ProcessSchedulingContext,
 	) {
 		const resolved = scheduling ?? forkedProcessScheduling(await captureProcessScheduling(process.pid));
+		const dynamic = captureHostProcessIdentitySync(resolved);
 		const platform = this.resolvedPlatformFingerprint ?? (await this.resolvePlatformFingerprint());
 		return {
-			prototype: await topLevelProcessPrototype(invocation, request, environment, projection, platform, resolved),
+			prototype: await topLevelProcessPrototype(invocation, request, environment, projection, platform, dynamic),
 			scheduling: resolved,
+			hostIdentityDigest: digestObject(dynamic),
 		};
 	}
 	private async processJournal(effects: ProcessPublication["effects"], events: readonly BufferedOutput[]): Promise<OrderedEffectEvent[]> {
@@ -3059,11 +3065,12 @@ export class LinuxProcessReuseBackend {
 		const projection = new ExecutionPathProjection({ sourceRoot, workspaceRoot: sourceRoot });
 		const { invocation } = input;
 		const ready = await this.resolveReady();
-		const { prototype } = await TimelineInterval.outside(() => {
+		const { prototype, hostIdentityDigest } = await TimelineInterval.outside(() => {
 			if (!request || !pathContains(sourceRoot, path.resolve(request.cwd))) throw new Error("process cwd is unmapped");
 			assertInvocationMatches(invocation, request);
 			return this.topLevelPrototype(invocation, request, projection);
 		});
+		session.hostIdentityDigest = hostIdentityDigest;
 		const keys = processLookupKeys(prototype);
 		const reserved = await TimelineInterval.outside(() => this.acquireProcess(keys, {
 			projection, scope, signal, computation: session, waiterLease: session.lease,
@@ -3138,9 +3145,17 @@ export class LinuxProcessReuseBackend {
 		};
 		const continuityReason = (proof: ReturnType<typeof executionDomainProof>) =>
 			session.sealedProof?.segments.find((seg) => seg.proof.reason)?.proof.reason || proof.reason;
+		const verifyDynamicIdentitySync = () => {
+			const expected = session.hostIdentityDigest;
+			if (!expected) return session.hasInvocation ? "process_identity_missing" : undefined;
+			if (digestObject(captureHostProcessIdentitySync()) !== expected)
+				return "process_execution_identity_changed";
+		};
 		const verifyContinuity = () => {
 			if (!admission) return signal.aborted ? "admission_disposed" : "admission_unverified";
 			if (session.incompleteReasons.size) return `incomplete:${[...session.incompleteReasons].join(",")}`;
+			const identityReason = verifyDynamicIdentitySync();
+			if (identityReason) return identityReason;
 			if (!admission.validate()) return continuityReason(admission.proof) || "continuity_lost";
 		};
 		session.invalidateReplayedCommand = (reason: string) => {
@@ -3166,6 +3181,23 @@ export class LinuxProcessReuseBackend {
 				ready.collector.check();
 			} catch (error) {
 				return admissionFailure("indeterminate", "execution_domain_unavailable", errorMessage(error));
+			}
+			const expectedDigest = session.hostIdentityDigest;
+			if (session.hasInvocation && !expectedDigest)
+				return admissionFailure("indeterminate", "process_identity_missing");
+			if (expectedDigest) {
+				let currentDigest: Sha256Digest;
+				try {
+					currentDigest = digestObject(await captureHostProcessIdentity());
+				} catch (error) {
+					if (signal.aborted) return admissionFailure("indeterminate", "process_session_disposed");
+					return admissionFailure("indeterminate", "process_execution_identity_unavailable", errorMessage(error));
+				}
+				if (signal.aborted) return admissionFailure("indeterminate", "process_session_disposed");
+				if (currentDigest !== expectedDigest) {
+					withdraw();
+					return admissionFailure("stale", "process_execution_identity_changed");
+				}
 			}
 			if (!verifyContinuity()) return { status: "valid", metrics: zeroValidationMetrics() };
 			withdraw();
@@ -3353,12 +3385,13 @@ export class LinuxProcessReuseBackend {
 							session.prepared = undefined;
 							const reused = prior?.request === request ? prior : undefined;
 							if (prior && !reused) prior.release();
-							const { output: { prototype, scheduling }, computation: preparation } = await TimelineInterval.outside(() =>
+							const { output: { prototype, scheduling, hostIdentityDigest }, computation: preparation } = await TimelineInterval.outside(() =>
 								TimelineInterval.measure(() =>
 									this.topLevelPrototype(invocation, request, session.projection, environment),
 								),
 							);
 							session.scheduling = scheduling;
+							session.task.hostIdentityDigest = hostIdentityDigest;
 							this.add(session.task, "wholeCommandRequests");
 							const result = await this.executeRequest(
 								session,
@@ -8947,7 +8980,7 @@ async function topLevelProcessPrototype(
 	environment: Readonly<Record<string, string>>,
 	projection: ExecutionPathProjection,
 	platformFingerprint: Sha256Digest,
-	scheduling: ProcessSchedulingContext,
+	dynamic: ReturnType<typeof captureHostProcessIdentitySync>,
 ) {
 	request.signal?.throwIfAborted();
 	return createExecPrototype({
@@ -8956,23 +8989,17 @@ async function topLevelProcessPrototype(
 		argv: [invocation.shell, ...shellArguments(invocation, request.command)],
 		logicalCwd: projection.toLogical(projection.toPhysical(request.cwd) ?? request.cwd),
 		environment,
-		umask: process.umask(),
+		umask: dynamic.umask,
 		processContextDigest: digestObject({
 			subcomputations: controlledSubcomputeChannel(request.environment)?.identity,
-			limits: sha256Digest(readFileSync("/proc/self/limits")),
-			credentials: {
-				uid: process.getuid?.(),
-				euid: process.geteuid?.(),
-				gid: process.getgid?.(),
-				egid: process.getegid?.(),
-				groups: process.getgroups?.(),
-			},
+			limits: dynamic.limits,
+			credentials: dynamic.credentials,
 			scheduler: {
-				...scheduling,
-				cpuCount: os.availableParallelism(),
+				...dynamic.scheduling,
+				cpuCount: dynamic.cpuCount,
 				timeout: request.timeout ?? null,
 			},
-			signals: "node-default",
+			signals: dynamic.signals,
 		}),
 		stdin:
 			invocation.commandTransport === "stdin"

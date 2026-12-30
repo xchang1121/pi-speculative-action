@@ -3249,3 +3249,157 @@ test.skipIf(process.platform !== "linux")(
 		}
 	},
 );
+
+test.skipIf(process.platform !== "linux")(
+	"completed adoption, in-flight join, and replay-backed speculative delivery all reject stale dynamic umask",
+	async () => {
+		const { LocalExecutionSession } = await import("../src/runtime-engine.ts");
+		const { ToolExecutionGateway } = await import("../src/execution-world.ts");
+		const fixture = await createLinuxProcessBenchmark("pi-reuse-delivery-umask-");
+		onTestFinished(async () => fixture.dispose());
+		const originalUmask = process.umask();
+		try {
+			const { executionFingerprint } = await fixture.prepare();
+			const cfg = resolveSpeculativeConfig({
+				processReuse: {
+					replayAcceptedTaints: [
+						"clock",
+						"random",
+						"pid_observation",
+						"descriptor_observation",
+						"confinement_observation",
+					],
+				},
+			});
+			await withSpeculativeConfig(cfg, async () => {
+				const gateway = new ToolExecutionGateway([fixture.world]);
+				const def = PI_ACTION_SEMANTICS.definition("bash")!;
+				let onNextForkStarted: (() => void) | undefined;
+				const buildKey = (command: string) =>
+					PI_ACTION_SEMANTICS.buildKey("bash", { command }, fixture.workspace, "umask-delivery-schema", {
+						fingerprint: executionFingerprint,
+						context: fixture.invocation({ command }),
+					})!;
+				type BashOutput = Awaited<ReturnType<typeof gateway.fork>>["output"];
+				const readTextOut = (out: BashOutput) => (out ? textOutput(out.result as Parameters<typeof textOutput>[0]) : "");
+				const session = new LocalExecutionSession<BashOutput>({
+					settings: () => ({ maxConcurrentActions: 4, resourceCacheMaxEntries: 16, resourceCacheMaxBytes: 64 << 20 }),
+					effect: () => "unbounded",
+					key: async (call) => buildKey(String((call.input as { command: string }).command)),
+					route: async (_call, key, signal) =>
+						gateway.resolve(
+							{ tool: "bash", action: key, effect: def.effect, requirements: def.requirements },
+							{ cwd: fixture.workspace, signal },
+						),
+					authorize: async () => ({ ok: true }),
+					fork: async (call, key, resolvedRoute, id, signal, res, parent) => {
+						const notify = onNextForkStarted;
+						if (notify) {
+							onNextForkStarted = undefined;
+							res.lease?.onProcessTiming((ev) => {
+								if (ev === "started") notify();
+							});
+						}
+						return gateway.fork(resolvedRoute, {
+							cwd: fixture.workspace,
+							tool: fixture.tool,
+							toolName: call.tool,
+							args: call.input,
+							action: key,
+							callID: id,
+							signal,
+							executionScope: { sessionID: "umask-delivery", turnID: id },
+							parentCheckpoint: parent?.checkpoint,
+							...res,
+						});
+					},
+					capture: async () => undefined,
+					native: async (call, key, signal, res) => {
+						const result = await gateway.observeOperations(
+							key,
+							{ sessionID: "umask-delivery", turnID: String(call.id ?? "actor") },
+							() => fixture.tool.execute(String(call.id ?? "actor"), call.input as never, signal),
+							() => {},
+							res.inputs,
+							{ cwd: fixture.workspace, signal, lease: res.lease },
+						);
+						return { result, isError: false };
+					},
+				});
+				try {
+					// 1. Completed speculative result direct adoption must reject when umask changes 022 -> 077.
+					process.umask(0o22);
+					const cmdDone = "umask && echo DONE_PATH";
+					const hDone = session.speculate({ tool: "bash", input: { command: cmdDone } });
+					await hDone.completion;
+					process.umask(0o77);
+					const resDone = await session.execute({ tool: "bash", input: { command: cmdDone }, id: "act-done" });
+					expect(resDone.served).toBe(false);
+					expect(readTextOut(resDone.output)).toContain("0077");
+					expect(readTextOut(resDone.output)).not.toContain("0022");
+
+					// 2. Joining an in-flight undelivered speculative branch must reject when umask changes 022 -> 077.
+					process.umask(0o22);
+					const cmdJoin = "sleep 0.35 && umask && echo JOIN_PATH";
+					const joinStarted = Promise.withResolvers<void>();
+					onNextForkStarted = joinStarted.resolve;
+					const hJoin = session.speculate({ tool: "bash", input: { command: cmdJoin } });
+					await joinStarted.promise;
+					process.umask(0o77);
+					const resJoin = await session.execute({ tool: "bash", input: { command: cmdJoin }, id: "act-join" });
+					expect(resJoin.served).toBe(false);
+					expect(readTextOut(resJoin.output)).toContain("0077");
+					expect(readTextOut(resJoin.output)).not.toContain("0022");
+					await hJoin.completion;
+
+					// 3. Replay-backed prepareProcess hit completed under umask 022 must reject when umask changes 022 -> 077.
+					process.umask(0o22);
+					const cmdReplay = "umask && echo REPLAY_PATH";
+					const resWarm = await session.execute({ tool: "bash", input: { command: cmdReplay }, id: "act-warm" });
+					expect(readTextOut(resWarm.output)).toContain("0022");
+					await expect.poll(() => fixture.backend.actorMetrics().wholeCommandPublished, { timeout: 10_000 }).toBeGreaterThanOrEqual(1);
+					const hReplay = session.speculate({ tool: "bash", input: { command: cmdReplay } });
+					await hReplay.completion;
+					process.umask(0o77);
+					const resReplay = await session.execute({ tool: "bash", input: { command: cmdReplay }, id: "act-replay" });
+					expect(resReplay.served).toBe(false);
+					expect(readTextOut(resReplay.output)).toContain("0077");
+					expect(readTextOut(resReplay.output)).not.toContain("0022");
+				} finally {
+					await session.close();
+				}
+			});
+		} finally {
+			process.umask(originalUmask);
+		}
+	},
+);
+
+test.skipIf(process.platform !== "linux")(
+	"liveLower overlayfs enforces preservesLowerAtime capability without heuristic shield",
+	async () => {
+		const svc = new WorkspaceSandboxService();
+		onTestFinished(async () => svc.dispose());
+		const internal = svc as unknown as {
+			thinkfsCapabilities: { capability: () => Promise<unknown> };
+			overlayfsCapabilities: { capability: () => Promise<unknown> };
+		};
+		vi.spyOn(internal.thinkfsCapabilities, "capability").mockResolvedValue({
+			available: false,
+			detail: "thinkfs disabled in test",
+		});
+		vi.spyOn(internal.overlayfsCapabilities, "capability").mockResolvedValue({
+			available: true,
+			driver: "fuse",
+			preservesLowerAtime: false,
+			preservesHardlinks: false,
+			binary: "/usr/bin/fuse-overlayfs",
+			fusermountBinary: "/usr/bin/fusermount3",
+			fingerprint: "fuse-test",
+			detail: "ready (fuse-overlayfs)",
+		});
+		await expect(svc.qualify({ driver: "overlayfs", liveLower: true })).rejects.toThrow(/lower atime isolation/i);
+		expect((await svc.qualify({ driver: "auto", liveLower: true })).driver).toBe("in_memory");
+		expect((await svc.qualify({ driver: "overlayfs", liveLower: false })).driver).toBe("overlayfs");
+	},
+);

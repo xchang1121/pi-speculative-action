@@ -42,6 +42,7 @@ import {
 import type { PatternAwareSettings, PatternAwareStore } from "./pattern-aware.ts";
 import { createPatternPlanSource, patternAwareSettings } from "./pattern-aware.ts";
 import { piToolErrorSettlement } from "./pi-tool-invocation.ts";
+import { captureHostProcessIdentity } from "./process-context.mjs";
 import { asRecord, immutableSnapshot, isImmutableSnapshot, speculativeTempDir, stableValueHash } from "./primitives.ts";
 import { tryObserveResourceChanges } from "./resource-version.ts";
 import { ProvenanceCertificateStore } from "./reuse-store.ts";
@@ -638,6 +639,7 @@ function assembleAgentExecutionHost(
 				...(resolved.identity !== undefined ? { identity: immutableSnapshot(resolved.identity) } : {}),
 				...(resolved.process ? { process: immutableSnapshot(resolved.process) } : {}),
 			});
+		const hostProcessIdentity = invocation?.process ? await captureHostProcessIdentity() : undefined;
 		const action =
 			schemaHash === undefined ||
 			![input, invocation?.identity, invocation?.process].every(isImmutableSnapshot)
@@ -657,7 +659,9 @@ function assembleAgentExecutionHost(
 														filesystemRoot: invocation.filesystemRoot ?? options.cwd,
 													},
 												]
-											: (invocation.identity ?? invocation),
+											: invocation.process
+												? [invocation.identity ?? invocation, { hostProcessIdentity }]
+												: (invocation.identity ?? invocation),
 									),
 									context: invocation,
 									semantics: invocation.semantics,

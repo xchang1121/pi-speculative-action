@@ -2763,7 +2763,7 @@ export class WorkspaceSandboxService {
 				};
 			}
 			const overlay = await this.overlayfsCapabilities.capability(options);
-			if (overlay.available) {
+			if (overlay.available && (!options.liveLower || overlay.preservesLowerAtime)) {
 				return {
 					driver: "overlayfs",
 					fingerprint: `immutable-cas-overlayfs:${overlay.fingerprint}`,
@@ -2773,6 +2773,8 @@ export class WorkspaceSandboxService {
 		}
 		const capability = await this.overlayfsCapabilities.capability(options);
 		if (!capability.available) throw new Error(capability.detail);
+		if (options.liveLower && !capability.preservesLowerAtime)
+			throw new Error(`live lower OverlayFS requires lower atime isolation (${capability.detail})`);
 		return {
 			driver: "overlayfs",
 			fingerprint: `immutable-cas-overlayfs:${capability.fingerprint}`,
