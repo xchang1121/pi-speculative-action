@@ -280,6 +280,10 @@ export interface ProcessPrototypeInput extends Omit<
 	readonly argv: readonly string[] | Uint8Array;
 	readonly environment: Readonly<Record<string, string | undefined>>;
 }
+let lastEnvInput: Readonly<Record<string, string | undefined>> | undefined;
+let lastEnvContractKey = "";
+let lastEnvEntries: readonly SemanticEnvironmentEntry[] | undefined;
+
 export function createExecPrototype(input: ProcessPrototypeInput): ExecPrototype {
 	const { argv, ...identity } = input;
 	const argvDigest = sha256Digest(argv instanceof Uint8Array ? argv : stableStringify(argv));
@@ -288,15 +292,14 @@ export function createExecPrototype(input: ProcessPrototypeInput): ExecPrototype
 		mode: policy.environmentMode,
 		keys: policy.environmentKeys,
 	};
-	return normalizePrototype({
-		...identity,
-		argvDigest,
-		environmentComplete: true,
-		environmentContract: {
-			mode: contract.mode,
-			keys: [...contract.keys].sort(),
-		},
-		environment: Object.entries(
+	const sortedKeys = [...contract.keys].sort();
+	const envKey = `${contract.mode}\0${sortedKeys.join("\0")}`;
+	const cacheable = Object.isFrozen(input.environment) && contract.mode !== "isolated";
+	let environment: readonly SemanticEnvironmentEntry[];
+	if (cacheable && input.environment === lastEnvInput && envKey === lastEnvContractKey && lastEnvEntries) {
+		environment = lastEnvEntries;
+	} else {
+		environment = Object.entries(
 			projectProcessEnvironment(
 				Object.fromEntries(
 					Object.entries(input.environment).filter(
@@ -313,7 +316,22 @@ export function createExecPrototype(input: ProcessPrototypeInput): ExecPrototype
 			value === undefined
 				? { name, present: false }
 				: { name, present: true, valueDigest: sha256Digest(value) },
-		),
+		);
+		if (cacheable) {
+			lastEnvInput = input.environment;
+			lastEnvContractKey = envKey;
+			lastEnvEntries = environment;
+		}
+	}
+	return normalizePrototype({
+		...identity,
+		argvDigest,
+		environmentComplete: true,
+		environmentContract: {
+			mode: contract.mode,
+			keys: sortedKeys,
+		},
+		environment,
 	});
 }
 /** Project byte-only output, optionally requiring distinct observed stderr with no emitted bytes. */

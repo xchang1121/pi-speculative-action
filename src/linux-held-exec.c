@@ -19,7 +19,6 @@
 #define PI_HELD_POLL_MS 5000
 #endif
 #include <ctype.h>
-#include <endian.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -50,7 +49,6 @@
 #include <sys/sysmacros.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
-#include <sys/uio.h>
 #include <sys/un.h>
 #include <sys/user.h>
 #include <sys/vfs.h>
@@ -114,6 +112,56 @@ static void register_startup(void) {
   startup_registered = pthread_atfork(NULL, NULL, startup_child) == 0;
 }
 
+static ssize_t send_fd_msg(int sock, int err, int fd, int raw_syscall) {
+  char control[CMSG_SPACE(sizeof(fd))] = {0};
+  struct iovec data = {.iov_base = &err, .iov_len = sizeof(err)};
+  struct msghdr message = {.msg_iov = &data, .msg_iovlen = 1};
+  if (!err && fd >= 0) {
+    message.msg_control = control;
+    message.msg_controllen = sizeof(control);
+    struct cmsghdr *header = CMSG_FIRSTHDR(&message);
+    header->cmsg_level = SOL_SOCKET;
+    header->cmsg_type = SCM_RIGHTS;
+    header->cmsg_len = CMSG_LEN(sizeof(fd));
+    *(int *)CMSG_DATA(header) = fd;
+  }
+  if (raw_syscall)
+    return syscall(SYS_sendmsg, sock, &message, MSG_NOSIGNAL);
+  ssize_t sent;
+  do { sent = sendmsg(sock, &message, MSG_NOSIGNAL); } while (sent < 0 && errno == EINTR);
+  return sent;
+}
+
+static int recv_fd_msg(int sock, int *err_out) {
+  int err = EIO, fd = -1;
+  char control[CMSG_SPACE(sizeof(fd))] = {0};
+  struct iovec data = {.iov_base = &err, .iov_len = sizeof(err)};
+  struct msghdr msg = {.msg_iov = &data, .msg_iovlen = 1, .msg_control = control, .msg_controllen = sizeof(control)};
+  ssize_t n;
+  do { n = recvmsg(sock, &msg, MSG_CMSG_CLOEXEC); } while (n < 0 && errno == EINTR);
+  if (n != (ssize_t)sizeof(err) || (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC))) {
+    *err_out = EIO;
+    return -2;
+  }
+  struct cmsghdr *hdr = CMSG_FIRSTHDR(&msg);
+  if (hdr && hdr->cmsg_level == SOL_SOCKET && hdr->cmsg_type == SCM_RIGHTS &&
+      hdr->cmsg_len == CMSG_LEN(sizeof(fd)))
+    fd = *(int *)CMSG_DATA(hdr);
+  *err_out = err;
+  return fd;
+}
+
+static ssize_t read_fd_all(int fd, void *buf, size_t cap) {
+  size_t len = 0;
+  while (len < cap) {
+    ssize_t n = read(fd, (unsigned char *)buf + len, cap - len);
+    if (n < 0) { if (errno == EINTR) continue; return -1; }
+    if (n == 0) break;
+    len += (size_t)n;
+  }
+  return (ssize_t)len;
+}
+
 /* One detached read-only mount tree per capture. The raw child never enters
  * libc's atfork launch gate and uses no allocator, stdio, or inherited locks.
  */
@@ -170,20 +218,8 @@ static int readonly_root_direct_ex(pid_t *out_child) {
     if (syscall(SYS_mount_setattr, descriptor, "", AT_EMPTY_PATH | AT_RECURSIVE, &attributes,
                 sizeof(attributes)))
       error = errno;
-  publish:;
-    char control[CMSG_SPACE(sizeof(descriptor))] = {0};
-    struct iovec data = {.iov_base = &error, .iov_len = sizeof(error)};
-    struct msghdr message = {.msg_iov = &data, .msg_iovlen = 1};
-    if (!error) {
-      message.msg_control = control;
-      message.msg_controllen = sizeof(control);
-      struct cmsghdr *header = CMSG_FIRSTHDR(&message);
-      header->cmsg_level = SOL_SOCKET;
-      header->cmsg_type = SCM_RIGHTS;
-      header->cmsg_len = CMSG_LEN(sizeof(descriptor));
-      *(int *)CMSG_DATA(header) = descriptor;
-    }
-    (void)syscall(SYS_sendmsg, channel[1], &message, MSG_NOSIGNAL);
+  publish:
+    (void)send_fd_msg(channel[1], error, descriptor, 1);
     syscall(SYS_exit_group, 0);
     __builtin_unreachable();
   }
@@ -195,20 +231,8 @@ static int readonly_root_direct_ex(pid_t *out_child) {
     errno = error;
     return -1;
   }
-  char control[CMSG_SPACE(sizeof(descriptor))] = {0};
-  struct iovec data = {.iov_base = &error, .iov_len = sizeof(error)};
-  struct msghdr message = {
-      .msg_iov = &data, .msg_iovlen = 1, .msg_control = control, .msg_controllen = sizeof(control)};
-  ssize_t count;
-  do {
-    count = recvmsg(channel[0], &message, MSG_CMSG_CLOEXEC);
-  } while (count < 0 && errno == EINTR);
-  if (count != sizeof(error) || message.msg_flags & (MSG_TRUNC | MSG_CTRUNC))
-    error = EIO;
-  struct cmsghdr *header = CMSG_FIRSTHDR(&message);
-  if (header && header->cmsg_level == SOL_SOCKET && header->cmsg_type == SCM_RIGHTS &&
-      header->cmsg_len == CMSG_LEN(sizeof(descriptor)))
-    descriptor = *(int *)CMSG_DATA(header);
+  descriptor = recv_fd_msg(channel[0], &error);
+  if (descriptor == -2) descriptor = -1;
   close(channel[0]);
   if (!error && descriptor >= 0 && out_child) {
     *out_child = child;
@@ -281,29 +305,14 @@ static int run_readonly_root_helper(pid_t expected_ppid) {
     pid_t child = -1;
     int fd = readonly_root_direct_ex(&child);
     int err = fd >= 0 ? 0 : (errno ? errno : EIO);
-    char control[CMSG_SPACE(sizeof(fd))] = {0};
-    struct iovec data = {.iov_base = &err, .iov_len = sizeof(err)};
-    struct msghdr message = {.msg_iov = &data, .msg_iovlen = 1};
-    if (!err && fd >= 0) {
-      message.msg_control = control;
-      message.msg_controllen = sizeof(control);
-      struct cmsghdr *header = CMSG_FIRSTHDR(&message);
-      header->cmsg_level = SOL_SOCKET;
-      header->cmsg_type = SCM_RIGHTS;
-      header->cmsg_len = CMSG_LEN(sizeof(fd));
-      *(int *)CMSG_DATA(header) = fd;
-    }
-    ssize_t sent;
-    do {
-      sent = sendmsg(3, &message, MSG_NOSIGNAL);
-    } while (sent < 0 && errno == EINTR);
+    ssize_t sent = send_fd_msg(3, err, fd, 0);
     if (fd >= 0)
       close(fd);
     if (child > 0) {
       int status = 0;
       while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
     }
-    if (sent != sizeof(err))
+    if (sent != (ssize_t)sizeof(err))
       return 0;
   }
 }
@@ -430,25 +439,11 @@ static int readonly_root(void) {
         continue;
       }
       int err = EIO;
-      int descriptor = -1;
-      char control[CMSG_SPACE(sizeof(descriptor))] = {0};
-      struct iovec data = {.iov_base = &err, .iov_len = sizeof(err)};
-      struct msghdr message = {.msg_iov = &data,
-                               .msg_iovlen = 1,
-                               .msg_control = control,
-                               .msg_controllen = sizeof(control)};
-      ssize_t count;
-      do {
-        count = recvmsg(ro_helper_fd, &message, MSG_CMSG_CLOEXEC);
-      } while (count < 0 && errno == EINTR);
-      if (count != sizeof(err) || (message.msg_flags & (MSG_TRUNC | MSG_CTRUNC))) {
+      int descriptor = recv_fd_msg(ro_helper_fd, &err);
+      if (descriptor == -2) {
         ro_helper_reset_locked();
         continue;
       }
-      struct cmsghdr *header = CMSG_FIRSTHDR(&message);
-      if (header && header->cmsg_level == SOL_SOCKET && header->cmsg_type == SCM_RIGHTS &&
-          header->cmsg_len == CMSG_LEN(sizeof(descriptor)))
-        descriptor = *(int *)CMSG_DATA(header);
       pthread_mutex_unlock(&ro_helper_mu);
       if (!err && descriptor >= 0)
         return descriptor;
@@ -1101,13 +1096,11 @@ struct decision_job {
 
 struct traced_process {
   pid_t pid;
-  int fd;
   int armed;
   enum { TRACE_RUNNING, TRACE_STOPPED, TRACE_GROUP_STOP } stop;
   int pending;
   int awaiting_barrier;
   int delivered;
-  int historical;
   int awaiting_parent;
   int vforking;
   struct decision_job *job;
@@ -1151,20 +1144,46 @@ static int transfer(int fd, void *buffer, size_t length, int writing) {
   return 0;
 }
 
-static int read_line(int fd, char *buffer, size_t capacity) {
-  size_t length = 0;
-  while (length + 1 < capacity) {
-    char byte;
-    if (transfer(fd, &byte, 1, 0) < 0)
-      return -1;
-    if (byte == '\n') {
-      buffer[length] = 0;
-      return 0;
+struct line_reader {
+  int fd;
+  size_t pos;
+  size_t len;
+  unsigned char buf[4096];
+};
+
+static int reader_read_line(struct line_reader *r, char *buffer, size_t capacity) {
+  size_t out = 0;
+  while (out + 1 < capacity) {
+    if (r->pos == r->len) {
+      ssize_t n;
+      do { n = read(r->fd, r->buf, sizeof(r->buf)); } while (n < 0 && errno == EINTR);
+      if (n <= 0) return -1;
+      r->pos = 0;
+      r->len = (size_t)n;
     }
-    buffer[length++] = byte;
+    unsigned char *nl = memchr(r->buf + r->pos, '\n', r->len - r->pos);
+    size_t take = nl ? (size_t)(nl - (r->buf + r->pos)) : (r->len - r->pos);
+    if (out + take >= capacity) { errno = EMSGSIZE; return -1; }
+    memcpy(buffer + out, r->buf + r->pos, take);
+    out += take;
+    r->pos += take + (nl ? 1 : 0);
+    if (nl) { buffer[out] = 0; return 0; }
   }
   errno = EMSGSIZE;
   return -1;
+}
+
+static int reader_read_exact(struct line_reader *r, void *buffer, size_t length) {
+  unsigned char *dst = buffer;
+  size_t buffered = r->len - r->pos;
+  if (buffered) {
+    size_t take = buffered < length ? buffered : length;
+    memcpy(dst, r->buf + r->pos, take);
+    r->pos += take;
+    dst += take;
+    length -= take;
+  }
+  return length ? transfer(r->fd, dst, length, 0) : 0;
 }
 
 static FILE *process_file(pid_t pid, const char *name) {
@@ -1272,21 +1291,12 @@ struct process_credentials {
   unsigned long long shared_pending;
 };
 
-static int parse_u32_field(const char *p, unsigned *out) {
-  while (*p == ' ' || *p == '\t') p++;
-  if (*p < '0' || *p > '9') return 0;
-  unsigned long v = 0;
-  while (*p >= '0' && *p <= '9') { v = v * 10ul + (unsigned long)(*p++ - '0'); }
-  *out = (unsigned)v;
-  return 1;
-}
-
-static int parse_u32_quad(const char *p, unsigned out[4]) {
-  for (unsigned i = 0; i < 4; i++) {
+static int parse_u32_list(const char *p, unsigned *out, unsigned count) {
+  for (unsigned i = 0; i < count; i++) {
     while (*p == ' ' || *p == '\t') p++;
     if (*p < '0' || *p > '9') return 0;
     unsigned long v = 0;
-    while (*p >= '0' && *p <= '9') { v = v * 10ul + (unsigned long)(*p++ - '0'); }
+    while (*p >= '0' && *p <= '9') v = v * 10ul + (unsigned long)(*p++ - '0');
     out[i] = (unsigned)v;
   }
   return 1;
@@ -1302,40 +1312,28 @@ static int parse_hex64_field(const char *p, unsigned long long *out) {
 }
 
 static int process_credentials(pid_t pid, struct process_credentials *value) {
-  char path[64];
+  char path[64], buf[4096];
   snprintf(path, sizeof(path), "/proc/%d/status", pid);
   int fd = open(path, O_RDONLY | O_CLOEXEC);
-  if (fd < 0)
-    return -1;
-  char buf[4096];
-  size_t len = 0;
-  for (;;) {
-    ssize_t n = read(fd, buf + len, sizeof(buf) - 1 - len);
-    if (n < 0) {
-      if (errno == EINTR) continue;
-      close(fd);
-      return -1;
-    }
-    if (n == 0) break;
-    len += (size_t)n;
-    if (len >= sizeof(buf) - 1) break;
-  }
+  if (fd < 0) return -1;
+  ssize_t len = read_fd_all(fd, buf, sizeof(buf) - 1);
   close(fd);
+  if (len < 0) return -1;
   buf[len] = '\0';
   unsigned fields = 0;
   for (const char *line = buf; *line; ) {
     const char *nl = strchr(line, '\n');
     size_t llen = nl ? (size_t)(nl - line) : strlen(line);
-    if (llen > 5 && !memcmp(line, "PPid:", 5)) fields |= parse_u32_field(line + 5, &value->parent) ? 1u : 0u;
-    else if (llen > 4 && !memcmp(line, "Uid:", 4)) fields |= parse_u32_quad(line + 4, value->uid) ? 2u : 0u;
-    else if (llen > 4 && !memcmp(line, "Gid:", 4)) fields |= parse_u32_quad(line + 4, value->gid) ? 4u : 0u;
+    if (llen > 5 && !memcmp(line, "PPid:", 5)) fields |= parse_u32_list(line + 5, &value->parent, 1) ? 1u : 0u;
+    else if (llen > 4 && !memcmp(line, "Uid:", 4)) fields |= parse_u32_list(line + 4, value->uid, 4) ? 2u : 0u;
+    else if (llen > 4 && !memcmp(line, "Gid:", 4)) fields |= parse_u32_list(line + 4, value->gid, 4) ? 4u : 0u;
     else if (llen > 7 && !memcmp(line, "CapPrm:", 7)) fields |= parse_hex64_field(line + 7, &value->permitted) ? 8u : 0u;
     else if (llen > 7 && !memcmp(line, "CapEff:", 7)) fields |= parse_hex64_field(line + 7, &value->effective) ? 16u : 0u;
     else if (llen > 7 && !memcmp(line, "CapInh:", 7)) fields |= parse_hex64_field(line + 7, &value->inheritable) ? 32u : 0u;
     else if (llen > 7 && !memcmp(line, "CapAmb:", 7)) fields |= parse_hex64_field(line + 7, &value->ambient) ? 64u : 0u;
-    else if (llen > 11 && !memcmp(line, "NoNewPrivs:", 11)) fields |= parse_u32_field(line + 11, &value->no_new_privileges) ? 128u : 0u;
-    else if (llen > 8 && !memcmp(line, "Threads:", 8)) fields |= parse_u32_field(line + 8, &value->threads) ? 256u : 0u;
-    else if (llen > 8 && !memcmp(line, "Seccomp:", 8)) fields |= parse_u32_field(line + 8, &value->seccomp) ? 512u : 0u;
+    else if (llen > 11 && !memcmp(line, "NoNewPrivs:", 11)) fields |= parse_u32_list(line + 11, &value->no_new_privileges, 1) ? 128u : 0u;
+    else if (llen > 8 && !memcmp(line, "Threads:", 8)) fields |= parse_u32_list(line + 8, &value->threads, 1) ? 256u : 0u;
+    else if (llen > 8 && !memcmp(line, "Seccomp:", 8)) fields |= parse_u32_list(line + 8, &value->seccomp, 1) ? 512u : 0u;
     else if (llen > 7 && !memcmp(line, "SigPnd:", 7)) fields |= parse_hex64_field(line + 7, &value->pending) ? 1024u : 0u;
     else if (llen > 7 && !memcmp(line, "ShdPnd:", 7)) fields |= parse_hex64_field(line + 7, &value->shared_pending) ? 2048u : 0u;
     line = nl ? nl + 1 : line + llen;
@@ -1469,7 +1467,7 @@ static int cwd_within_root(pid_t pid, const char *root) {
 static int has_shared_context_sibling(struct traced_process *processes, struct traced_process *self) {
 #ifdef SYS_kcmp
   for (struct traced_process *other = processes; other; other = other->next) {
-    if (other == self || other->historical || other->pid == self->pid)
+    if (other == self || other->pid == self->pid)
       continue;
     long same_files = syscall(SYS_kcmp, self->pid, other->pid, KCMP_FILES, 0, 0);
     if (same_files == 0 || (same_files < 0 && errno != ESRCH))
@@ -1498,6 +1496,7 @@ static int actor_decision(struct decision_job *job) {
   strcpy(address.sun_path, job->socket_path);
   if (connect(connection, (struct sockaddr *)&address, sizeof(address)) < 0)
     return -1;
+  struct line_reader reader = {.fd = connection, .pos = 0, .len = 0};
   char line[PI_HELD_LINE_BYTES];
   int length =
       job->probe
@@ -1509,14 +1508,12 @@ static int actor_decision(struct decision_job *job) {
                      job->token, job->execution_id, (long)job->pid, (long)getpid());
   if (length <= 0 || length >= (int)sizeof(line) ||
       transfer(connection, line, (size_t)length, 1) < 0 ||
-      read_line(connection, line, sizeof(line)) < 0)
+      reader_read_line(&reader, line, sizeof(line)) < 0)
     return -1;
   if (!strcmp(line, "C"))
     return -1;
   if (!strcmp(line, "F"))
     return -2;
-  if (!strcmp(line, "O"))
-    return connection;
   int deferred_barrier = 0;
   int isolated = 0;
   if (job->probe) {
@@ -1533,15 +1530,15 @@ static int actor_decision(struct decision_job *job) {
         (void)transfer(connection, "N\n", 2, 1);
         return -1;
       }
-      if (transfer(connection, "R\n", 2, 1) < 0 || read_line(connection, line, sizeof(line)) < 0)
+      if (transfer(connection, "R\n", 2, 1) < 0 || reader_read_line(&reader, line, sizeof(line)) < 0)
         return -1;
       if (!strcmp(line, "C"))
         return -1;
       if (!strcmp(line, "F"))
         return -2;
-      if (!strcmp(line, "O"))
-        return connection;
     }
+  } else if (!job->release_barrier && !strncmp(line, "Z ", 2)) {
+    isolated = 1;
   }
   unsigned code;
   size_t total;
@@ -1570,12 +1567,12 @@ static int actor_decision(struct decision_job *job) {
   size_t received = 0;
   for (unsigned index = 0; index < job->count; index++) {
     struct output_event *event = &job->events[index];
-    if (read_line(connection, line, sizeof(line)) < 0 ||
+    if (reader_read_line(&reader, line, sizeof(line)) < 0 ||
         sscanf(line, "O %u %zu", &event->fd, &event->length) != 2 ||
         (event->fd != 1 && event->fd != 2) || event->length > total - received)
       goto decline;
     if (event->length && (!(event->data = malloc(event->length)) ||
-                          transfer(connection, event->data, event->length, 0) < 0))
+                          reader_read_exact(&reader, event->data, event->length) < 0))
       goto decline;
     received += event->length;
   }
@@ -1617,7 +1614,7 @@ static int actor_decision(struct decision_job *job) {
     if (request_tracer(job, TRACER_CMD_ARM_AND_RELEASE_BASE + 125u) < 0)
       return -2;
   } else {
-    if (transfer(connection, "S\n", 2, 1) < 0 || read_line(connection, line, sizeof(line)) < 0)
+    if (transfer(connection, "S\n", 2, 1) < 0 || reader_read_line(&reader, line, sizeof(line)) < 0)
       return -1;
     if (!strcmp(line, "X")) {
       if (!job->count && !job->has_output_flags) {
@@ -1631,7 +1628,7 @@ static int actor_decision(struct decision_job *job) {
     } else if (!strcmp(line, "G")) {
       if (request_tracer(job, 125) < 0)
         return -2;
-      if (transfer(connection, "A\n", 2, 1) < 0 || read_line(connection, line, sizeof(line)) < 0 ||
+      if (transfer(connection, "A\n", 2, 1) < 0 || reader_read_line(&reader, line, sizeof(line)) < 0 ||
           strcmp(line, "R"))
         return -2;
       if (job->release_barrier && request_tracer(job, TRACER_CMD_RELEASE_BARRIER) < 0)
@@ -1713,8 +1710,13 @@ static int start_decision(struct traced_process *process, const char *socket_pat
                                .result = -1,
                                .release_barrier = release_barrier,
                                .probe = probe};
-  if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, job->channel) < 0 ||
-      pthread_create(&job->thread, NULL, decide_process, job) != 0) {
+  pthread_attr_t attr;
+  int attr_ok = pthread_attr_init(&attr) == 0;
+  if (attr_ok) (void)pthread_attr_setstacksize(&attr, 256 * 1024);
+  int created = socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, job->channel) == 0 &&
+                pthread_create(&job->thread, attr_ok ? &attr : NULL, decide_process, job) == 0;
+  if (attr_ok) pthread_attr_destroy(&attr);
+  if (!created) {
     free_job(job);
     return -1;
   }
@@ -1730,7 +1732,7 @@ static int advance_decision(struct traced_process *item, int descriptors, pid_t 
   if (received == sizeof(code)) {
     char reply;
     if (code == TRACER_CMD_ACQUIRE_BARRIER) {
-      if (descriptors && !item->historical) {
+      if (descriptors) {
         item->pending = 1;
         item->awaiting_barrier = 1;
         return 0;
@@ -1768,10 +1770,6 @@ static int advance_decision(struct traced_process *item, int descriptors, pid_t 
     pthread_join(job->thread, NULL);
     int result = job->result;
     int had_barrier = job->release_barrier || item->awaiting_barrier;
-    if (result >= 0) {
-      item->fd = result;
-      job->connection = -1;
-    }
     free_job(job);
     item->job = NULL;
     item->awaiting_barrier = 0;
@@ -1780,17 +1778,12 @@ static int advance_decision(struct traced_process *item, int descriptors, pid_t 
   return received < 0 && (errno == EAGAIN || errno == EINTR) ? 0 : -1;
 }
 
-static void finish_observation(struct traced_process *observer, int completed) {
+static void finish_observation(struct traced_process *observer) {
   if (observer->job) {
     pthread_cancel(observer->job->thread);
     pthread_join(observer->job->thread, NULL);
     free_job(observer->job);
     observer->job = NULL;
-  }
-  if (observer->fd >= 0) {
-    (void)transfer(observer->fd, completed ? "D\n" : "C\n", 2, 1);
-    close(observer->fd);
-    observer->fd = -1;
   }
 }
 
@@ -1798,12 +1791,12 @@ static int track_process(struct traced_process **processes, pid_t pid) {
   struct traced_process *observer = malloc(sizeof(*observer));
   if (!observer)
     return -1;
-  *observer = (struct traced_process){.pid = pid, .fd = -1, .next = *processes};
+  *observer = (struct traced_process){.pid = pid, .next = *processes};
   *processes = observer;
   return 0;
 }
 
-static void release_process(struct traced_process **processes, pid_t pid, int completed) {
+static void release_process(struct traced_process **processes, pid_t pid) {
   struct traced_process **cursor = processes;
   while (*cursor) {
     struct traced_process *observer = *cursor;
@@ -1812,7 +1805,7 @@ static void release_process(struct traced_process **processes, pid_t pid, int co
       continue;
     }
     *cursor = observer->next;
-    finish_observation(observer, completed);
+    finish_observation(observer);
     free(observer);
   }
 }
@@ -1824,25 +1817,23 @@ static int release_tracees(struct traced_process **processes, int *acknowledged)
   int live = 0;
   int waiting = 0;
   for (struct traced_process *item = *processes; item;) {
-    if (!item->historical) {
-      if (item->stop == TRACE_STOPPED && !item->awaiting_parent) {
-        if (ptrace(PTRACE_DETACH, item->pid, 0, item->delivered) < 0 && errno != ESRCH)
-          return -1;
-        release_process(processes, item->pid, 0);
-        item = *processes;
-        live = waiting = 0;
-        continue;
-      }
-      live = 1;
-      waiting |= !item->vforking;
-      if (ptrace(PTRACE_INTERRUPT, item->pid, 0, 0) < 0 && errno != ESRCH && errno != EIO)
+    if (item->stop == TRACE_STOPPED && !item->awaiting_parent) {
+      if (ptrace(PTRACE_DETACH, item->pid, 0, item->delivered) < 0 && errno != ESRCH)
         return -1;
+      release_process(processes, item->pid);
+      item = *processes;
+      live = waiting = 0;
+      continue;
     }
+    live = 1;
+    waiting |= !item->vforking;
+    if (ptrace(PTRACE_INTERRUPT, item->pid, 0, 0) < 0 && errno != ESRCH && errno != EIO)
+      return -1;
     item = item->next;
   }
   if (!waiting && !*acknowledged) {
     for (struct traced_process *item = *processes; item; item = item->next)
-      finish_observation(item, 0);
+      finish_observation(item);
     (void)transfer(STDOUT_FILENO, "R", 1, 1);
     close(STDOUT_FILENO);
     *acknowledged = 1;
@@ -2010,26 +2001,11 @@ static int compute_cmdline_tag(pid_t pid, const char *exe_buf, size_t exe_len, u
   char path[64];
   snprintf(path, sizeof(path), "/proc/%ld/cmdline", (long)pid);
   int fd = open(path, O_RDONLY | O_CLOEXEC);
-  if (fd < 0)
-    return 0;
-  size_t total = 0;
-  for (;;) {
-    ssize_t r = read(fd, cmdline + total, sizeof(cmdline) - total);
-    if (r < 0) {
-      if (errno == EINTR) continue;
-      close(fd);
-      return 0;
-    }
-    if (r == 0) break;
-    total += (size_t)r;
-    if (total > PI_HELD_CMDLINE_MAX) {
-      close(fd);
-      return 0;
-    }
-  }
+  if (fd < 0) return 0;
+  ssize_t got = read_fd_all(fd, cmdline, sizeof(cmdline));
   close(fd);
-  if (total == 0)
-    return 0;
+  if (got <= 0 || (size_t)got > PI_HELD_CMDLINE_MAX) return 0;
+  size_t total = (size_t)got;
   if (cmdline[total - 1] == '\0')
     total--;
   struct pi_sha256 sha;
@@ -2166,6 +2142,7 @@ static int trace(const char *socket_path, const char *token, const char *executi
                  unsigned skip_code, int descriptors, int skip_root, const char *source_root,
                  const char *filter_path, int cold_limit) {
   pid_t barrier = 0;
+  int fatal_exit = 0;
   sigset_t blocked;
   sigset_t original;
   sigemptyset(&blocked);
@@ -2246,7 +2223,7 @@ static int trace(const char *socket_path, const char *token, const char *executi
       }
       if (!barrier)
         for (struct traced_process *item = processes; item; item = item->next)
-          if (item->pending && !item->historical) {
+          if (item->pending) {
             barrier = item->pid;
             break;
           }
@@ -2254,7 +2231,7 @@ static int trace(const char *socket_path, const char *token, const char *executi
       for (struct traced_process *item = processes; item; item = item->next) {
         /* While its vfork child retains the address space a parent runs nothing: it
          * cannot stop, and needs not. */
-        if (item->historical || item->stop != TRACE_RUNNING || item->vforking)
+        if (item->stop != TRACE_RUNNING || item->vforking)
           continue;
         ready = 0;
         if (barrier && ptrace(PTRACE_INTERRUPT, item->pid, 0, 0) < 0 && errno != ESRCH &&
@@ -2262,7 +2239,7 @@ static int trace(const char *socket_path, const char *token, const char *executi
           goto fatal;
       }
       for (struct traced_process *item = processes; item; item = item->next) {
-        if (item->historical || item->stop == TRACE_RUNNING)
+        if (item->stop == TRACE_RUNNING)
           continue;
         if (barrier) {
           if (ready && item->pid == barrier) {
@@ -2314,7 +2291,7 @@ static int trace(const char *socket_path, const char *token, const char *executi
     if (pid == 0) {
       if (descriptors && phase == OBSERVING && !barrier) {
         for (struct traced_process *item = processes; item; item = item->next)
-          if (!item->historical && item->stop != TRACE_RUNNING && !item->job && !item->awaiting_parent)
+          if (item->stop != TRACE_RUNNING && !item->job && !item->awaiting_parent)
             goto outer_loop;
       }
       size_t count = 2;
@@ -2350,7 +2327,7 @@ static int trace(const char *socket_path, const char *token, const char *executi
         if (item->pid == pid && item->armed)
           goto fatal;
       }
-      release_process(&processes, pid, 1);
+      release_process(&processes, pid);
       if (pid == root || barrier || was_barrier)
         break;
       continue;
@@ -2360,7 +2337,7 @@ static int trace(const char *socket_path, const char *token, const char *executi
     unsigned event = (unsigned)status >> 16;
     int delivered = WSTOPSIG(status);
     struct traced_process *current = processes;
-    while (current && (current->pid != pid || current->historical))
+    while (current && current->pid != pid)
       current = current->next;
     /* waitpid may deliver an automatically attached child's stop before its
      * parent's fork event. */
@@ -2434,7 +2411,7 @@ static int trace(const char *socket_path, const char *token, const char *executi
       /* A non-leader exec replaces its TID without a separate death
        * notification. */
       if ((pid_t)previous != pid) {
-        release_process(&processes, (pid_t)previous, 0);
+        release_process(&processes, (pid_t)previous);
       }
     }
     if (target_exec) {
@@ -2449,18 +2426,8 @@ static int trace(const char *socket_path, const char *token, const char *executi
         for (struct traced_process *item = processes; item; item = item->next) {
           if (item->pid != pid)
             continue;
-          /* Earlier images still own completion of this process, including
-           * later execs.
-           */
-          if (item->fd >= 0) {
-            if (track_process(&processes, pid) < 0)
-              goto fatal;
-            item->historical = 1;
-            item = processes;
-            item->stop = TRACE_STOPPED;
-          }
           int cls = filter_classify(filter, pid);
-          if (cls == 0 && cold_remaining <= 0)
+          if (cls == 0 && pid != root && cold_remaining <= 0)
             break;
           if (!process_owned(pid, &credentials)) {
             phase = DRAINING;
@@ -2470,7 +2437,7 @@ static int trace(const char *socket_path, const char *token, const char *executi
           if ((source_root && !cwd_within_root(pid, source_root)) ||
               scan_descriptors(pid, 1, &regular_stdio) != 0)
             break;
-          if (cls == 0 && regular_stdio)
+          if (descriptors && cls == 0 && regular_stdio)
             break;
           if (descriptors && has_shared_context_sibling(processes, item)) {
             if (cls == 0 && pid != root)
@@ -2506,11 +2473,13 @@ static int trace(const char *socket_path, const char *token, const char *executi
   }
 done_trace:
   while (processes)
-    release_process(&processes, processes->pid, 0);
+    release_process(&processes, processes->pid);
   free(polling);
   close(signals);
   if (filter)
     munmap((void *)filter, PI_HELD_FILTER_BYTES);
+  if (fatal_exit)
+    return 125;
   pthread_sigmask(SIG_SETMASK, &original, NULL);
   if (root_status < 0)
     return phase != OBSERVING ? 0 : 125;
@@ -2537,13 +2506,8 @@ fatal:
       continue;
     break;
   }
-  while (processes)
-    release_process(&processes, processes->pid, 0);
-  free(polling);
-  close(signals);
-  if (filter)
-    munmap((void *)filter, PI_HELD_FILTER_BYTES);
-  return 125;
+  fatal_exit = 1;
+  goto done_trace;
 }
 
 static int prepare_stdio(char *route, int closed_input) {
@@ -2765,19 +2729,9 @@ static int execute_domain_ns(const char *id_str, const char *socket_path, const 
     close(sfd);
     return 70;
   }
-  size_t got = 0;
-  while (got < total) {
-    ssize_t n = read(sfd, buf + got, total - got);
-    if (n <= 0) {
-      if (n < 0 && errno == EINTR)
-        continue;
-      free(buf);
-      close(sfd);
-      return 70;
-    }
-    got += (size_t)n;
-  }
+  ssize_t got = read_fd_all(sfd, buf, total);
   close(sfd);
+  if (got != (ssize_t)total) { free(buf); return 70; }
   buf[total] = '\0';
   uint32_t payload_len = 0;
   memcpy(&payload_len, buf, 4);

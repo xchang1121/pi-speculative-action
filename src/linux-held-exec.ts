@@ -70,6 +70,9 @@ export interface CompiledSealPlan {
 }
 import {
 	captureProcessContextSync,
+	captureProcessSchedulingSync,
+	type CheckedDescriptors,
+	type PrefetchedProcessContext,
 	type ProcessExecutionContext,
 	type ProcessLaunchOptions,
 } from "./process-context.mjs";
@@ -238,10 +241,15 @@ export async function executionDomainCollector(binary: string) {
 				string,
 				{ readonly dev: bigint; readonly ino: bigint; version: bigint; blocks?: bigint; blksize?: bigint }
 			>();
+			const admittedDevs = new Set<bigint>();
+			let cleanEpoch = 0;
+			let admitEpoch = 0;
+			const cleanInputEpochs = new WeakMap<readonly DomainChangeQuery[], number>();
+			const admittedPlans = new WeakMap<readonly unknown[], number>();
 			let cleanAt: bigint | undefined;
 			const verifiedClean = new Map<string, { mask: number; names?: Set<string> }>();
 			const verifiedDevs = new Set<bigint>();
-			const resetVerifiedClean = () => { cleanAt = undefined; verifiedClean.clear(); verifiedDevs.clear(); };
+			const resetVerifiedClean = () => { cleanAt = undefined; cleanEpoch++; admitEpoch++; verifiedClean.clear(); verifiedDevs.clear(); };
 			const queryVersion = () => {
 				if (phase !== "watching") return;
 				const answer = request(6, id);
@@ -319,14 +327,18 @@ export async function executionDomainCollector(binary: string) {
 					return;
 				}
 			};
-			const recordClean = (inputs: readonly DomainChangeQuery[], checked: NonNullable<ReturnType<typeof queryChanges>>) => {
+			const recordClean = (inputs: readonly DomainChangeQuery[], checked: NonNullable<ReturnType<typeof queryChanges>>): boolean => {
 				if (cleanAt === undefined) cleanAt = checked.version;
-				if (checked.version < cleanAt) return;
+				if (checked.version < cleanAt) return false;
+				let allClean = true;
 				for (const input of inputs) {
 					const key = `${input.dev}:${input.ino}`;
 					const target = input.entryName === undefined ? key : `${key}:${input.entryName}`;
 					if (checked.objects.has(target) || checked.unstable.has(target)) {
 						verifiedClean.delete(key);
+						if (admittedObjects.delete(key)) admitEpoch++;
+						cleanEpoch++;
+						allClean = false;
 						continue;
 					}
 					let row = verifiedClean.get(key);
@@ -335,22 +347,43 @@ export async function executionDomainCollector(binary: string) {
 					else (row.names ??= new Set()).add(input.entryName);
 					verifiedDevs.add(input.dev);
 				}
+				return allClean;
 			};
-			const advanceClean = (targetVersion: bigint) => {
+			const advanceClean = (targetVersion: bigint, knownSince?: bigint, knownDelta?: ReturnType<typeof queryDelta>) => {
 				if (cleanAt === undefined) { cleanAt = targetVersion; return; }
 				if (cleanAt >= targetVersion) return;
-				const step = queryDelta(cleanAt);
+				const step = knownSince === cleanAt ? knownDelta : queryDelta(cleanAt);
 				if (!step || (step.memfdDev && verifiedDevs.has(step.memfdDev))) resetVerifiedClean();
-				else { for (const key of step.objects.keys()) verifiedClean.delete(key); cleanAt = step.version; }
+				else {
+					if (step.memfdDev && admittedDevs.has(step.memfdDev)) admitEpoch++;
+					for (const key of step.objects.keys()) {
+						if (verifiedClean.delete(key)) cleanEpoch++;
+						if (admittedObjects.delete(key)) admitEpoch++;
+					}
+					cleanAt = step.version;
+				}
 			};
 			const queryUnchanged = (since: bigint, inputs: readonly DomainChangeQuery[]) => {
 				const delta = queryDelta(since);
 				if (!delta || (delta.memfdDev && inputs.some((input) => input.dev === delta.memfdDev))) {
 					const full = queryChanges(since, inputs);
-					if (full) { advanceClean(full.version); recordClean(inputs, full); }
+					if (full) {
+						advanceClean(full.version);
+						if (recordClean(inputs, full) && cleanAt !== undefined) cleanInputEpochs.set(inputs, cleanEpoch);
+					}
 					return full;
 				}
-				advanceClean(delta.version);
+				advanceClean(delta.version, since, delta);
+				if (cleanAt !== undefined && cleanInputEpochs.get(inputs) === cleanEpoch) {
+					let hit = false;
+					if (delta.objects.size) {
+						for (const input of inputs) {
+							if (delta.objects.has(`${input.dev}:${input.ino}`)) { hit = true; break; }
+						}
+					}
+					if (!hit)
+						return { version: delta.version, objects: new Set<string>(), unstable: new Set<string>(), pureAtime: new Set<string>(), bindingChanged: new Set<string>() };
+				}
 				const suspect: DomainChangeQuery[] = [];
 				for (const input of inputs) {
 					const key = `${input.dev}:${input.ino}`, row = verifiedClean.get(key);
@@ -359,11 +392,13 @@ export async function executionDomainCollector(binary: string) {
 						? !row.names?.has(input.entryName)
 						: !(row.mask & cleanBit(input, false)))) suspect.push(input);
 				}
-				if (!suspect.length)
+				if (!suspect.length) {
+					if (cleanAt !== undefined) cleanInputEpochs.set(inputs, cleanEpoch);
 					return { version: delta.version, objects: new Set<string>(), unstable: new Set<string>(), pureAtime: new Set<string>(), bindingChanged: new Set<string>() };
+				}
 				const checked = queryChanges(since, suspect);
 				if (checked) {
-					recordClean(suspect, checked);
+					if (recordClean(suspect, checked) && cleanAt !== undefined) cleanInputEpochs.set(inputs, cleanEpoch);
 					// Objects omitted from the precise query are covered only through the delta.
 					checked.version = delta.version;
 				}
@@ -428,6 +463,7 @@ export async function executionDomainCollector(binary: string) {
 				watch: (roots: readonly string[]) => {
 					if (phase === "closed") return "execution record owner is closed";
 					admittedObjects.clear();
+					admittedDevs.clear();
 					resetVerifiedClean();
 					deltaExpiredThrough = undefined;
 					try {
@@ -446,9 +482,17 @@ export async function executionDomainCollector(binary: string) {
 						readonly blocks?: bigint;
 						readonly blksize?: bigint;
 					}[],
+					verifiedCleanAt?: bigint,
 				) => {
 					if (failure?.startsWith("seal_admit:")) failure = undefined;
 					if (phase !== "watching") return false;
+					if (
+						verifiedCleanAt !== undefined &&
+						cleanAt !== undefined &&
+						cleanAt >= verifiedCleanAt &&
+						admittedPlans.get(objects) === admitEpoch
+					)
+						return "cached" as const;
 					type AdmitItem = (typeof objects)[number];
 					const cached: Array<{ readonly key: string; readonly info: AdmitItem }> = [];
 					const fresh: AdmitItem[] = [];
@@ -480,9 +524,10 @@ export async function executionDomainCollector(binary: string) {
 							if (!items.length) continue;
 							const queries = items.map(({ info }) => ({ dev: info.dev, ino: info.ino, contents: true, atime: false }));
 							const checked = forceFull ? queryChanges(min!, queries) : queryUnchanged(min!, queries);
+							if (forceFull && checked) advanceClean(checked.version);
 							for (const { key, info } of items) {
 								if (!checked || checked.objects.has(key) || checked.unstable.has(key)) {
-									admittedObjects.delete(key);
+									if (admittedObjects.delete(key)) admitEpoch++;
 									fresh.push(info);
 								} else {
 									const rec = admittedObjects.get(key);
@@ -491,7 +536,10 @@ export async function executionDomainCollector(binary: string) {
 							}
 						}
 					}
-					if (!fresh.length) return "cached" as const;
+					if (!fresh.length) {
+						if (cleanAt !== undefined) admittedPlans.set(objects, admitEpoch);
+						return "cached" as const;
+					}
 					const preVersion = queryVersion();
 					try {
 						for (let index = 0; index < fresh.length; index += changeBatch) {
@@ -527,6 +575,12 @@ export async function executionDomainCollector(binary: string) {
 							for (const info of fresh) {
 								const key = `${info.dev}:${info.ino}`;
 								const prev = admittedObjects.get(key);
+								if (
+									prev &&
+									((info.blocks !== undefined && prev.blocks !== undefined && prev.blocks !== info.blocks) ||
+										(info.blksize !== undefined && prev.blksize !== undefined && prev.blksize !== info.blksize))
+								)
+									admitEpoch++;
 								admittedObjects.set(key, {
 									dev: info.dev,
 									ino: info.ino,
@@ -534,7 +588,9 @@ export async function executionDomainCollector(binary: string) {
 									blocks: info.blocks ?? prev?.blocks,
 									blksize: info.blksize ?? prev?.blksize,
 								});
+								admittedDevs.add(info.dev);
 							}
+							if (cleanAt === undefined) cleanAt = preVersion;
 						}
 						return "admitted" as const;
 					} catch {
@@ -762,7 +818,7 @@ export function bindExecutionDomainProof(
 						return false;
 					}
 					if (compiled.objects.length && !admitted) {
-						const admitResult = domain.admit(compiled.objects);
+						const admitResult = domain.admit(compiled.objects, verifiedAt);
 						if (!admitResult) return failLive(domain.failure || "seal_admit:input_census_unstable_or_unsupported");
 						if (admitResult !== "cached" && !unchanged("seal_post_admit")) return false;
 						admitted = true;
@@ -798,6 +854,9 @@ export function bindExecutionDomainProof(
 			},
 			changes(since: bigint, inputs: readonly DomainChangeQuery[]) {
 				return domain.closed ? undefined : domain.changes(since, inputs);
+			},
+			delta(since: bigint) {
+				return domain.closed ? undefined : domain.delta(since);
 			},
 			pureAtime(sinceOverride = since) {
 				const noop = (_items: Iterable<{ readonly dev: bigint; readonly ino: bigint }>) => {};
@@ -1345,11 +1404,7 @@ export interface HeldExecSnapshot extends Partial<ProcessLaunchOptions> {
 		"key" | "umask" | "descriptorTypes" | "byteStreamKey" | "silentStderrKey" | "distinctStderr" | "observedOutputs"
 	>;
 }
-export interface HeldExecClock {
-	readonly startedAt: number;
-	readonly completedAt: number;
-}
-/** Same-process transport clocks; native completion exists only when the existing decision requested it. */
+/** Same-process transport clocks. */
 export interface HeldExecTiming {
 	readonly requestedAt: number;
 	readonly completedAt: number;
@@ -1362,10 +1417,6 @@ export type HeldExecDecision = {
 	/** Continue only this held launch; a later launch must observe candidates available then. */
 	(| {
 				readonly kind: "continue";
-				readonly observeCompletion?: (
-					durationMs: number | undefined,
-					clock?: HeldExecClock,
-				) => void | Promise<void>;
 		  }
 		| {
 				readonly kind: "replay";
@@ -1810,10 +1861,7 @@ export class LinuxHeldExecBoundary {
 					if (decision.kind === "continue") {
 						completedAt = performance.now();
 						outcome = "continued";
-						if (!decision.observeCompletion) return void socket.end("C\n");
-						const native = await observeCompletion(socket, decision.observeCompletion);
-						if (native) completedAt = native.startedAt;
-						return;
+						return void socket.end("C\n");
 					}
 			const code = decision.exitCode;
 			const flags = decision.outputStatusFlags;
@@ -1828,7 +1876,7 @@ export class LinuxHeldExecBoundary {
 						flags.some((v) => !isSafeCount(v, 0, OUTPUT_STATUS_FLAG_MASK) || (v & ~OUTPUT_STATUS_FLAG_MASK) !== 0)))
 			)
 				return void socket.end("C\n");
-			const isolated = deferredBarrier && request.probe === 2 && !decision.commit && !flags;
+			const isolated = (!active.descriptors || (deferredBarrier && request.probe === 2)) && !decision.commit && !flags;
 			if (isolated) {
 				if (!(await decision.validate())) return void socket.end("C\n");
 				active.signal.throwIfAborted();
@@ -1928,69 +1976,52 @@ export class LinuxHeldExecBoundary {
 		}
 	}
 }
-async function observeCompletion(
-	socket: net.Socket,
-	observe: (durationMs: number | undefined, clock?: HeldExecClock) => void | Promise<void>,
-): Promise<HeldExecClock | undefined> {
-	const startedAt = performance.now();
-	let clock: HeldExecClock | undefined;
-	try {
-		await writeProcessChannel(socket, Buffer.from("O\n"));
-		if ((await readLine(socket)) === "D")
-			clock = Object.freeze({ startedAt, completedAt: performance.now() });
-	} finally {
-		try {
-			await observe(clock && Math.max(0, clock.completedAt - clock.startedAt), clock);
-		} catch {
-			// Drain optional observation without replacing the already-authorized process outcome.
-		}
-		socket.end();
-	}
-	return clock;
-}
 let invocationPathBuf: Buffer | undefined;
-function finishInspectHeldExec(
-	pid: number,
-	executable: string,
-	context: ProcessExecutionContext,
-	prefetched?: { readonly cwd?: string; readonly argv?: readonly string[] },
-) {
+function readInvokedPathSync(pid: number): string {
 	const root = `/proc/${pid}`;
-	const cwd = prefetched?.cwd ?? readlinkSync(`${root}/cwd`);
-	const argv = prefetched?.argv ? [...prefetched.argv] : decodeNullFields(readFileSync(`${root}/cmdline`));
-	if (!argv.length) throw new Error("held process argv is empty");
-	const environment = parseCanonicalEnvironment(readFileSync(`${root}/environ`));
-	let invokedPath: string | undefined;
+	const maxLen = speculativeConfig().processReuse.invocationPathBytes;
 	const auxiliary = readFileSync(`${root}/auxv`);
 	const memFd = openSync(`${root}/mem`, constants.O_RDONLY);
 	try {
-		const maxLen = speculativeConfig().processReuse.invocationPathBytes;
 		if (!invocationPathBuf || invocationPathBuf.length < maxLen) invocationPathBuf = Buffer.allocUnsafe(maxLen);
-		for (let at = 0; at + 16 <= auxiliary.length; at += 16)
+		for (let at = 0; at + 16 <= auxiliary.length; at += 16) {
 			if (auxiliary.readBigUInt64LE(at) === 31n) {
-				const bytesRead = readSync(
-					memFd,
-					invocationPathBuf,
-					0,
-					maxLen,
-					Number(auxiliary.readBigUInt64LE(at + 8)),
-				);
+				const bytesRead = readSync(memFd, invocationPathBuf, 0, maxLen, Number(auxiliary.readBigUInt64LE(at + 8)));
 				const end = invocationPathBuf.subarray(0, bytesRead).indexOf(0);
-				if (end >= 0) invokedPath = invocationPathBuf.subarray(0, end).toString();
+				if (end >= 0) return invocationPathBuf.subarray(0, end).toString();
 				break;
 			}
+		}
 	} finally {
 		closeSync(memFd);
 	}
-	if (!invokedPath) throw new Error("held process invocation name is unavailable");
+	throw new Error("held process invocation name is unavailable");
+}
+export interface DeferredProcRaw extends PrefetchedProcessContext {
+	readonly cmdline?: Buffer;
+	readonly environ: Buffer;
+	readonly status: string;
+	readonly comm: string;
+	readonly invokedPath: string;
+}
+export function captureDeferredProcSync(
+	pid: number,
+	descriptors: CheckedDescriptors,
+	statusText?: string,
+	hasArgv = false,
+): DeferredProcRaw {
+	const root = `/proc/${pid}`;
+	const checked = descriptors._checked;
+	const status = statusText ?? readFileSync(`${root}/status`, "utf8");
 	return {
-		executable,
-		...context.launch,
-		argv,
-		cwd,
-		environment,
-		context,
-		invocation: [invokedPath, readFileSync(`${root}/comm`, "utf8").replace(/\n$/, "")] as const,
+		...(hasArgv ? {} : { cmdline: readFileSync(`${root}/cmdline`) }),
+		environ: readFileSync(`${root}/environ`),
+		status,
+		limits: readFileSync(`${root}/limits`),
+		comm: readFileSync(`${root}/comm`, "utf8").replace(/\n$/, ""),
+		invokedPath: readInvokedPathSync(pid),
+		fdinfo: [0, 1, 2].map((fd) => (checked?.[fd] ? readFileSync(`${root}/fdinfo/${fd}`, "utf8") : undefined)),
+		scheduling: captureProcessSchedulingSync(pid, undefined, status),
 	};
 }
 /** Inspect the installed, stopped image synchronously once native scheduling probing is initialized. */
@@ -1999,11 +2030,40 @@ export function inspectHeldExecProcessSync(
 	executable: string,
 	requireReplayable = false,
 	descriptorNames?: readonly string[],
-	prefetched?: { readonly cwd?: string; readonly argv?: readonly string[]; readonly statusText?: string },
+	prefetched?: {
+		readonly cwd?: string;
+		readonly argv?: readonly string[];
+		readonly statusText?: string;
+		readonly raw?: DeferredProcRaw;
+	},
 ) {
-	const descriptors = descriptorNames ?? readdirSync(`/proc/${pid}/fd`);
-	const context = captureProcessContextSync(pid, descriptors, requireReplayable && !descriptorNames, nativeFilesystem, prefetched?.statusText);
-	return finishInspectHeldExec(pid, executable, context, prefetched);
+	const root = `/proc/${pid}`;
+	const raw = prefetched?.raw;
+	const descriptors = descriptorNames ?? readdirSync(`${root}/fd`);
+	const context = captureProcessContextSync(
+		pid,
+		descriptors,
+		requireReplayable && !descriptorNames,
+		nativeFilesystem,
+		raw?.status ?? prefetched?.statusText,
+		raw,
+	);
+	const cwd = prefetched?.cwd ?? readlinkSync(`${root}/cwd`);
+	const argv = prefetched?.argv
+		? [...prefetched.argv]
+		: decodeNullFields(raw?.cmdline ?? readFileSync(`${root}/cmdline`));
+	if (!argv.length) throw new Error("held process argv is empty");
+	const environment = parseCanonicalEnvironment(raw?.environ ?? readFileSync(`${root}/environ`));
+	const invokedPath = raw?.invokedPath ?? readInvokedPathSync(pid);
+	return {
+		executable,
+		...context.launch,
+		argv,
+		cwd,
+		environment,
+		context,
+		invocation: [invokedPath, raw?.comm ?? readFileSync(`${root}/comm`, "utf8").replace(/\n$/, "")] as const,
+	};
 }
 export function readHeldExecArgv(pid: number): string[] | undefined {
 	try {
@@ -2019,7 +2079,10 @@ export function decodeNullFields(bytes: Buffer): string[] {
 	if (fields.at(-1) === "") fields.pop();
 	return fields;
 }
+let lastEnvRaw: Buffer | undefined;
+let lastEnv: Record<string, string> | undefined;
 export function parseCanonicalEnvironment(bytes: Buffer): Record<string, string> {
+	if (lastEnvRaw && lastEnv && bytes.length === lastEnvRaw.length && bytes.equals(lastEnvRaw)) return lastEnv;
 	const environment: Record<string, string> = Object.create(null);
 	for (const entry of decodeNullFields(bytes)) {
 		const separator = entry.indexOf("=");
@@ -2027,6 +2090,9 @@ export function parseCanonicalEnvironment(bytes: Buffer): Record<string, string>
 			throw new Error("held process environment is not canonical");
 		environment[entry.slice(0, separator)] = entry.slice(separator + 1);
 	}
+	Object.freeze(environment);
+	lastEnvRaw = Buffer.from(bytes);
+	lastEnv = environment;
 	return environment;
 }
 const TRACER_PID_RE = /^TracerPid:\s*(\d+)$/m;
@@ -2034,12 +2100,13 @@ const STATE_TRACED_RE = /^State:\s+t\b/m;
 function parseRequest(line: string): WireRequest | undefined {
 	try {
 		const value = JSON.parse(line) as Partial<WireRequest>;
-		const keys = Object.keys(value).length;
+		const hasProbe = value.probe !== undefined;
 		return /^[0-9a-f]{64}$/.test(value.token ?? "") &&
 			/^[0-9a-f]{48}$/.test(value.execution ?? "") &&
 			isSafeCount(value.pid, 1) &&
 			isSafeCount(value.tracer, 1) &&
-			(keys === 4 || (keys === 5 && (value.probe === 1 || value.probe === 2)))
+			Object.keys(value).length === 4 + (hasProbe ? 1 : 0) &&
+			(!hasProbe || value.probe === 1 || value.probe === 2)
 			? Object.freeze(value as WireRequest)
 			: undefined;
 	} catch {

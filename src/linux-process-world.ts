@@ -270,6 +270,10 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 						),
 			speculation: {
 				reserveOnMiss: true,
+				separateAuthoritative: (request) => {
+					const cwd = processInvocation(request.action?.executionContext ?? request.executionContext)?.cwd;
+					return Boolean(cwd && qualifiedDrivers.get(path.resolve(cwd))?.driver === "thinkfs");
+				},
 				tools: options.completedOnly ? options.tools : undefined,
 				capabilities: UNRESTRICTED_PROCESS_EFFECTS.capabilities,
 				acceptsCheckpoint: (checkpoint, cwd) => workspaceSandbox.acceptsCheckpoint(checkpoint, cwd),

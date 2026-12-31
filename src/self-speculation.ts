@@ -271,14 +271,6 @@ export class ActorForkPlanSource {
 	reset(): void {
 		for (const turnID of [...this.pending.keys()]) this.closeTurn(turnID);
 	}
-	waitForBatches(turnID: string, signal: AbortSignal): Promise<readonly ActorForkActionBatch[]> {
-		const pending = this.pending.get(turnID);
-		if (!pending || signal.aborted) return Promise.resolve([]);
-		return raceAbortSignal(pending.promise, signal, () => {
-			pending.controller.abort();
-			return [];
-		});
-	}
 }
 function raceAbortSignal<T>(promise: Promise<T>, signal: AbortSignal, onAbort: () => T): Promise<T> {
 	return new Promise<T>((resolve) => {

@@ -753,10 +753,10 @@ export function execHostText(
 interface PromotedPriority {
 	count: number;
 	readonly waiters: Set<() => void>;
+	listeners?: Set<(boosted: boolean) => void>;
 }
 interface ForegroundStore {
-	active: boolean;
-	readonly setActive?: (active: boolean) => void;
+	readonly active: boolean;
 	readonly promoted?: PromotedPriority;
 }
 export interface PromotableTask<T> {
@@ -832,47 +832,59 @@ function awaitWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<
 	});
 }
 
-function promotePriority<T>(promoted: PromotedPriority, run: () => Promise<T>): Promise<T> {
-	if (!isForegroundPriority()) return run();
-	if (++promoted.count === 1) {
+function setPromotedCount(promoted: PromotedPriority, delta: 1 | -1): void {
+	const wasBoosted = promoted.count > 0;
+	promoted.count = Math.max(0, promoted.count + delta);
+	const isBoosted = promoted.count > 0;
+	if (wasBoosted === isBoosted) return;
+	if (isBoosted) {
 		for (const wake of [...promoted.waiters]) wake();
 		promoted.waiters.clear();
 	}
+	if (promoted.listeners) {
+		for (const listener of [...promoted.listeners]) {
+			if (promoted.listeners.has(listener)) listener(isBoosted);
+		}
+	}
+}
+
+function createBoostHandle(promoted: PromotedPriority): (boosted: boolean) => void {
+	let active = false;
+	return (boosted: boolean) => {
+		if (active === boosted) return;
+		active = boosted;
+		setPromotedCount(promoted, boosted ? 1 : -1);
+	};
+}
+
+function promotePriority<T>(promoted: PromotedPriority, run: () => Promise<T>): Promise<T> {
+	const store = foregroundContext.getStore();
+	if (!store) return run();
+	const set = createBoostHandle(promoted);
+	const parent = store.active ? undefined : store.promoted;
+	if (store.active) {
+		set(true);
+	} else if (parent && parent !== promoted) {
+		set(parent.count > 0);
+		(parent.listeners ??= new Set()).add(set);
+	}
 	return run().finally(() => {
-		promoted.count--;
+		parent?.listeners?.delete(set);
+		set(false);
 	});
 }
 
 /** Prioritize foreground Actor validation/commit over background speculative slicing loops. */
 export async function withForegroundPriority<T>(fn: () => Promise<T>): Promise<T> {
 	if (foregroundContext.getStore()?.active) return fn();
-	const setForeground = (active: boolean) => {
-		if (token.active === active) return;
-		token.active = active;
-		if (active) foregroundActive++;
-		else if (--foregroundActive === 0 && foregroundIdleWaiters.size) {
+	foregroundActive++;
+	try {
+		return await foregroundContext.run({ active: true }, fn);
+	} finally {
+		if (--foregroundActive === 0 && foregroundIdleWaiters.size) {
 			for (const wake of [...foregroundIdleWaiters]) wake();
 			foregroundIdleWaiters.clear();
 		}
-	};
-	const token: ForegroundStore = { active: false, setActive: setForeground };
-	setForeground(true);
-	try {
-		return await foregroundContext.run(token, fn);
-	} finally {
-		setForeground(false);
-	}
-}
-
-/** Temporarily release foreground priority while awaiting background cleanup drain so it cannot self-deadlock. */
-export async function withoutForegroundPriority<T>(fn: () => Promise<T>): Promise<T> {
-	const store = foregroundContext.getStore();
-	if (!store?.active || !store.setActive) return fn();
-	store.setActive(false);
-	try {
-		return await fn();
-	} finally {
-		store.setActive(true);
 	}
 }
 
@@ -888,19 +900,7 @@ export function withPromotablePriority<T>(
 	const existing = foregroundContext.getStore();
 	if (existing?.active) return fn(() => {});
 	const promoted: PromotedPriority = existing?.promoted ?? { count: 0, waiters: new Set() };
-	let boostActive = false;
-	const setBoosted = (boosted: boolean) => {
-		if (boostActive === boosted) return;
-		boostActive = boosted;
-		if (boosted) {
-			if (++promoted.count === 1) {
-				for (const wake of [...promoted.waiters]) wake();
-				promoted.waiters.clear();
-			}
-		} else {
-			promoted.count = Math.max(0, promoted.count - 1);
-		}
-	};
+	const setBoosted = createBoostHandle(promoted);
 	const run = () => fn(setBoosted).finally(() => setBoosted(false));
 	return existing?.promoted === promoted
 		? run()

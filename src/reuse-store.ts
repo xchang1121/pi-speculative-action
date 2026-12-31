@@ -447,14 +447,6 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 	[persistCaptured](reference: ArtifactReference): Buffer | undefined {
 		return !this.lifetime.sealed && this.has(reference) ? this.value(reference).image : undefined;
 	}
-	canReadDirectSync(reference: ArtifactReference): boolean {
-		if (this.lifetime.sealed) return false;
-		const entry = this.values.get(reference.digest);
-		return (
-			entry?.reference.size === reference.size &&
-			(entry.image !== undefined || (entry.inMemory === true && entry.object !== undefined))
-		);
-	}
 	snapshotHeap(references: readonly ArtifactReference[], maxStoredBytes: number): ArtifactReadView | undefined {
 		if (this.lifetime.sealed) return undefined;
 		const view = new ArtifactReadView(this.cas, { ...this.limits, maxStoredBytes });
@@ -468,23 +460,6 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 		} catch {
 			return undefined;
 		}
-	}
-	readDirect(reference: ArtifactReference): Buffer | undefined;
-	readDirect(reference: ArtifactReference, scratch: Buffer): Uint8Array | undefined;
-	readDirect(reference: ArtifactReference, scratch?: Buffer): Uint8Array | undefined {
-		if (this.lifetime.sealed) return undefined;
-		const entry = this.values.get(reference.digest);
-		if (!entry || entry.reference.size !== reference.size) return undefined;
-		if (entry.image) {
-			if (!scratch || scratch.length < reference.size) return Buffer.from(entry.image);
-			entry.image.copy(scratch);
-			return scratch.subarray(0, reference.size);
-		}
-		if (scratch && entry.inMemory && entry.object && scratch.length >= reference.size) {
-			readExactSync(entry.object.handle.fd, scratch, reference.size, 0);
-			return scratch.subarray(0, reference.size);
-		}
-		return undefined;
 	}
 	checkBudget(reference: ArtifactReference): void {
 		validateArtifact(reference);
@@ -618,9 +593,7 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 				const artifactPath = this.cas.artifactPath(reference.digest);
 				let image: Buffer | undefined;
 				if (readSmall) {
-					image = process.platform === "linux"
-						? readSmallArtifactSync(artifactPath, reference.size, reference.digest)
-						: await loadVerifiedSmallArtifact(artifactPath, reference, signal, false);
+					image = await loadVerifiedSmallArtifact(artifactPath, reference, signal, true);
 					if (!image) return false;
 				}
 				if (!image && pin && !readSmall) handle = await openArtifactFile(artifactPath);
@@ -738,7 +711,6 @@ export class ProvenanceCertificateStore {
 		touched: Set<string>;
 		verifiedSizes: Map<string, number>;
 		statements: Map<string, ReturnType<DatabaseSync["prepare"]>>;
-		preparedUpdates: Array<{ readonly root: string; readonly composite: string; readonly id: Sha256Digest }>;
 		certificateAdditions: Array<{ readonly executable: string; readonly weakKey: string; readonly commandKey: string }>;
 		nodeAdditions: EvidenceNode[];
 		certificateDeleted: boolean;
@@ -772,13 +744,6 @@ export class ProvenanceCertificateStore {
 			readonly ids: readonly Sha256Digest[];
 			readonly paths: ReadonlyMap<string, readonly number[]>;
 			readonly contentPaths: ReadonlyMap<string, readonly number[]>;
-		}
-	>(32);
-	private readonly lastPreparedCatalogs = new BoundedRecencyMap<
-		string,
-		{
-			revision: number;
-			readonly byKey: Map<string, Sha256Digest[]>;
 		}
 	>(32);
 	private certIndex?: CertificateIndex & { readonly dev: bigint; readonly ino: bigint; revision: number };
@@ -1170,11 +1135,7 @@ export class ProvenanceCertificateStore {
 			this.statement(database, "INSERT OR REPLACE INTO input_versions(id, root, value) VALUES (?, ?, ?)")
 				.run(id, input.root, encoded);
 			const index = this.statement(database, "INSERT OR IGNORE INTO input_preparations VALUES (?, ?, ?, ?, ?)");
-			const activePub = this.publication.getStore();
-			for (const { binding, prepKey } of preparations) {
-				index.run(input.root, binding, prepKey, id, record.createdAt);
-				activePub?.preparedUpdates.push({ root: input.root, composite: `${binding}\0${prepKey}`, id });
-			}
+			for (const { binding, prepKey } of preparations) index.run(input.root, binding, prepKey, id, record.createdAt);
 			this.rememberInputEntrySummary(id, record.payload);
 			return record;
 		});
@@ -1213,45 +1174,6 @@ export class ProvenanceCertificateStore {
 			[query.root, query.binding, query.prepKey, limit], decodeInputVersion, signal,
 		)) candidates.push(record);
 		return candidates;
-	}
-	/** One revision-keyed index supplies preparation candidate hints for a whole resource query. */
-	async preparedInputIndex(root: string, limit: number, signal: AbortSignal, drain = true) {
-		if (drain)
-			await this.drainInputPublications((scope) => !scope || (scope.root === root && Boolean(scope.preparedKeys?.size)), signal);
-		this.assertDiscoveryLimit(limit);
-		const revisionRows = await this.query("SELECT revision FROM changes WHERE path = ''", [], signal);
-		const revision = revisionRows.length ? Number(revisionRows[0]?.revision ?? 0) : -1;
-		if (revision < 0) return (_binding: string, _prepKey: string): readonly Sha256Digest[] => [];
-		let catalog = this.lastPreparedCatalogs.get(root);
-		if (!catalog || catalog.revision !== revision) {
-			const pageSize = Math.max(1, Math.min(2048, Math.floor(this.maxReadBytes / 512)));
-			const byKey = new Map<string, Sha256Digest[]>();
-			const seenPerKey = new Map<string, Set<Sha256Digest>>();
-			for (let offset = 0; ; offset += pageSize) {
-				const page = await this.query(
-					"SELECT binding, prep_key, input_id FROM input_preparations WHERE root = ? ORDER BY updated_at DESC, input_id DESC LIMIT ? OFFSET ?",
-					[root, pageSize, offset], signal,
-				);
-				for (const row of page) {
-					if (typeof row.binding !== "string" || typeof row.prep_key !== "string" || !isSha256Digest(row.input_id)) continue;
-					const composite = `${row.binding}\0${row.prep_key}`;
-					let seen = seenPerKey.get(composite);
-					if (!seen) seenPerKey.set(composite, (seen = new Set()));
-					if (seen.has(row.input_id)) continue;
-					seen.add(row.input_id);
-					const list = byKey.get(composite);
-					if (list) list.push(row.input_id); else byKey.set(composite, [row.input_id]);
-				}
-				if (page.length < pageSize) break;
-			}
-			catalog = { revision, byKey };
-			this.lastPreparedCatalogs.set(root, catalog);
-		}
-		const { byKey } = catalog;
-		return (binding: string, prepKey: string): readonly Sha256Digest[] => {
-			const list = byKey.get(`${binding}\0${prepKey}`);
-			return list ? (list.length <= limit ? list : list.slice(0, limit)) : [];
-		};
 	}
 	/** Finite discovery hints, newest publication first; every row still needs current input and CAS validation. */
 	async *candidatesInputVersions(root: string, limit: number, signal?: AbortSignal): AsyncGenerator<StoredInputVersion> {
@@ -1688,7 +1610,6 @@ export class ProvenanceCertificateStore {
 				);
 				this.inputEntrySummaries.clear();
 				this.lastInputCatalogs.clear();
-				this.lastPreparedCatalogs.clear();
 				this.certIndex = undefined;
 				this.decodedNodesById.clear();
 				this.persistedNodeIds.clear();
@@ -2009,7 +1930,6 @@ export class ProvenanceCertificateStore {
 		if (this.readonlyDb?.dev !== present.dev || this.readonlyDb?.ino !== present.ino) {
 			this.readonlyDb?.db.close();
 			this.readonlyDb = undefined;
-			this.lastPreparedCatalogs.clear();
 			this.certIndex = undefined;
 			const opened = new DatabaseSync(target, { readOnly: true });
 			opened.exec("PRAGMA query_only=ON");
@@ -2100,7 +2020,6 @@ export class ProvenanceCertificateStore {
 				touched: new Set(touched),
 				verifiedSizes: new Map<string, number>(),
 				statements: new Map<string, ReturnType<DatabaseSync["prepare"]>>(),
-				preparedUpdates: [] as Array<{ readonly root: string; readonly composite: string; readonly id: Sha256Digest }>,
 				certificateAdditions: [] as Array<{ readonly executable: string; readonly weakKey: string; readonly commandKey: string }>,
 				nodeAdditions: [] as EvidenceNode[],
 				certificateDeleted: false,
@@ -2147,21 +2066,6 @@ export class ProvenanceCertificateStore {
 						this.certIndex = Object.assign(index, { dev: present.dev, ino: present.ino, revision: version });
 					} catch {
 						/* Next read loads the shared index from disk. */
-					}
-				}
-				if (!publication.touched.has(".clear") && this.lastPreparedCatalogs.size) {
-					const deletedInput = [...publication.touched].some((key) => key.startsWith("input:")) && !publication.preparedUpdates.length;
-					if (!deletedInput) {
-						for (const [root, catalog] of this.lastPreparedCatalogs) {
-							if (catalog.revision !== prevVersion) continue;
-							for (const item of publication.preparedUpdates) {
-								if (item.root !== root) continue;
-								let list = catalog.byKey.get(item.composite);
-								if (!list) catalog.byKey.set(item.composite, [item.id]);
-								else if (!list.includes(item.id)) list.unshift(item.id);
-							}
-							catalog.revision = version;
-						}
 					}
 				}
 				return value;

@@ -93,6 +93,15 @@ export interface ProvenanceValidationContext {
 				readonly unstable?: ReadonlySet<string>;
 		  }
 		| undefined;
+	readonly cacheDelta?: (
+		since: bigint,
+	) =>
+		| {
+				readonly version: bigint;
+				readonly objects: ReadonlyMap<string, readonly [bigint, bigint]>;
+				readonly memfdDev?: bigint;
+		  }
+		| undefined;
 	/** When true, return per-certificate lookup, resolved-endpoint, and absence-prefix proofs; "compiled" allows cached seal plans. */
 	readonly collectProofs?: boolean | "compiled";
 }
@@ -120,6 +129,8 @@ export interface SharedValidationCache {
 	listSource?: FilesystemReadView;
 	list?: ReturnType<typeof sharedWalk<Promise<Awaited<ReturnType<typeof captureFilesystemEntry>>>, string>>;
 	inodes: Map<string, { readonly dev: bigint; readonly ino: bigint; contents: boolean; atime: boolean }>;
+	unverifiedInodes: Set<string>;
+	inodeDevs: Set<bigint>;
 	depsByInode: Map<string, Set<string>>;
 	validatedNodes: Map<Sha256Digest, CachedValidatedNode>;
 	nodesByInode: Map<string, Set<Sha256Digest>>;
@@ -147,6 +158,8 @@ export function createSharedValidationCache(): SharedValidationCache {
 		syncStats: new Map(),
 		observed: new Map(),
 		inodes: new Map(),
+		unverifiedInodes: new Set(),
+		inodeDevs: new Set(),
 		depsByInode: new Map(),
 		validatedNodes: new Map(),
 		nodesByInode: new Map(),
@@ -155,18 +168,45 @@ export function createSharedValidationCache(): SharedValidationCache {
 		ancestorCache: new Map(),
 	};
 }
+function evictSharedCacheInodes(cache: SharedValidationCache, dirty: Iterable<string>): void {
+	for (const inodeKey of dirty) {
+		const deps = cache.depsByInode.get(inodeKey);
+		if (deps) {
+			for (const key of deps) evictSharedKey(cache, key);
+			cache.depsByInode.delete(inodeKey);
+		}
+		const affectedNodes = cache.nodesByInode.get(inodeKey);
+		if (affectedNodes) {
+			const queue = [...affectedNodes];
+			cache.nodesByInode.delete(inodeKey);
+			for (let qi = 0; qi < queue.length; qi++) {
+				const nodeId = queue[qi]!;
+				const removed = cache.validatedNodes.get(nodeId);
+				if (!removed) continue;
+				cache.validatedNodes.delete(nodeId);
+				for (const other of removed.inodeKeys)
+					if (other !== inodeKey) cache.nodesByInode.get(other)?.delete(nodeId);
+				for (const childId of removed.children) deleteSetMap(cache.parentNodesByChild, childId, nodeId);
+				const parents = cache.parentNodesByChild.get(nodeId);
+				if (parents) {
+					for (const parentId of parents) queue.push(parentId);
+					cache.parentNodesByChild.delete(nodeId);
+				}
+			}
+		}
+		cache.inodes.delete(inodeKey);
+	}
+}
 function resetSharedValidationCache(cache: SharedValidationCache, version: bigint | undefined): void {
 	cache.version = version;
 	cache.syncStats = new Map();
 	cache.observed = new Map();
 	cache.listSource = undefined;
 	cache.list = undefined;
-	cache.inodes.clear();
-	cache.depsByInode.clear();
-	cache.validatedNodes.clear();
-	cache.nodesByInode.clear();
-	cache.parentNodesByChild.clear();
-	cache.ephemeralKeys.clear();
+	for (const store of [
+		cache.inodes, cache.unverifiedInodes, cache.inodeDevs, cache.depsByInode,
+		cache.validatedNodes, cache.nodesByInode, cache.parentNodesByChild, cache.ephemeralKeys, cache.ancestorCache,
+	]) store.clear();
 }
 export function resolveAncestorChain<Node extends ValidatedBindingNode = ValidatedBindingNode>(
 	startPath: string,
@@ -370,10 +410,12 @@ function bindSharedCachePath(
 			const contents = i === 0 && leafContents;
 			const atime = i === 0 && leafAtime;
 			if (existing) {
-				if (contents) existing.contents = true;
-				if (atime) existing.atime = true;
+				if (contents && !existing.contents) { existing.contents = true; cache.unverifiedInodes.add(key); }
+				if (atime && !existing.atime) { existing.atime = true; cache.unverifiedInodes.add(key); }
 			} else {
 				cache.inodes.set(key, { dev: node.dev, ino: node.ino, contents, atime });
+				cache.unverifiedInodes.add(key);
+				cache.inodeDevs.add(node.dev);
 			}
 			addSetMap(cache.depsByInode, key, entryKey);
 		}
@@ -425,7 +467,7 @@ type ValidatedProcessInputs = Extract<DynamicDependencyValidation, { status: "va
 };
 /** One lookup, one projection: share per-dependency observations across candidate certificates, never across lookups. */
 export async function withDependencyValidationScope<T>(
-	context: Pick<ProvenanceValidationContext, "readView" | "signal" | "sharedCache" | "cacheVersion" | "cacheChanges">,
+	context: Pick<ProvenanceValidationContext, "readView" | "signal" | "sharedCache" | "cacheVersion" | "cacheChanges" | "cacheDelta">,
 	run: (
 		validate: (
 			certificate: DynamicDependencyCertificate,
@@ -438,59 +480,43 @@ export async function withDependencyValidationScope<T>(
 	let sharedCache: SharedValidationCache | undefined;
 	let cacheVersion: bigint | undefined;
 	if (context.sharedCache && context.cacheVersion) {
-		const currentVersion = context.cacheVersion();
-		if (currentVersion !== undefined) {
-			const cache = context.sharedCache;
-			if (cache.version !== currentVersion) {
-				// A lookup can visit ancestors before it registers any inode. They belong to this epoch.
-				cache.ancestorCache = new Map();
-				if (cache.version !== undefined && context.cacheChanges && cache.inodes.size > 0) {
-					const delta = context.cacheChanges(cache.version, [...cache.inodes.values()]);
+		const cache = context.sharedCache;
+		const advanceCache = (nextVersion: bigint, dirty: Iterable<string>) => {
+			cache.ancestorCache = new Map();
+			for (const key of cache.ephemeralKeys) evictSharedKey(cache, key);
+			cache.ephemeralKeys.clear();
+			cache.listSource = undefined;
+			cache.list = undefined;
+			evictSharedCacheInodes(cache, dirty);
+			cache.version = nextVersion;
+		};
+		const fastDelta =
+			cache.version !== undefined && cache.unverifiedInodes.size === 0 && context.cacheDelta
+				? context.cacheDelta(cache.version)
+				: undefined;
+		if (fastDelta && (!fastDelta.memfdDev || !cache.inodeDevs.has(fastDelta.memfdDev))) {
+			if (fastDelta.version !== cache.version)
+				advanceCache(fastDelta.version, [...fastDelta.objects.keys()].filter((k) => cache.inodes.has(k)));
+			sharedCache = cache;
+			cacheVersion = cache.version;
+		} else {
+			const currentVersion = context.cacheVersion();
+			if (currentVersion !== undefined) {
+				if (cache.version !== currentVersion) {
+					const delta =
+						cache.version !== undefined && context.cacheChanges && cache.inodes.size > 0
+							? context.cacheChanges(cache.version, [...cache.inodes.values()])
+							: undefined;
 					if (!delta) {
 						resetSharedValidationCache(cache, currentVersion);
 					} else {
-						for (const key of cache.ephemeralKeys) evictSharedKey(cache, key);
-						cache.ephemeralKeys.clear();
-						cache.listSource = undefined;
-						cache.list = undefined;
-						const dirty = delta.unstable?.size
-							? new Set([...delta.objects, ...delta.unstable])
-							: delta.objects;
-						for (const inodeKey of dirty) {
-							const deps = cache.depsByInode.get(inodeKey);
-							if (deps) {
-								for (const key of deps) evictSharedKey(cache, key);
-								cache.depsByInode.delete(inodeKey);
-							}
-							const affectedNodes = cache.nodesByInode.get(inodeKey);
-							if (affectedNodes) {
-								const queue = [...affectedNodes];
-								cache.nodesByInode.delete(inodeKey);
-								for (let qi = 0; qi < queue.length; qi++) {
-									const nodeId = queue[qi]!;
-									const removed = cache.validatedNodes.get(nodeId);
-									if (!removed) continue;
-									cache.validatedNodes.delete(nodeId);
-									for (const other of removed.inodeKeys)
-										if (other !== inodeKey) cache.nodesByInode.get(other)?.delete(nodeId);
-									for (const childId of removed.children) deleteSetMap(cache.parentNodesByChild, childId, nodeId);
-									const parents = cache.parentNodesByChild.get(nodeId);
-									if (parents) {
-										for (const parentId of parents) queue.push(parentId);
-										cache.parentNodesByChild.delete(nodeId);
-									}
-								}
-							}
-							cache.inodes.delete(inodeKey);
-						}
-						cache.version = delta.version;
+						cache.unverifiedInodes.clear();
+						advanceCache(delta.version, delta.unstable?.size ? new Set([...delta.objects, ...delta.unstable]) : delta.objects);
 					}
-				} else {
-					resetSharedValidationCache(cache, currentVersion);
 				}
+				sharedCache = cache;
+				cacheVersion = cache.version;
 			}
-			sharedCache = cache;
-			cacheVersion = cache.version;
 		}
 	}
 	const tryCachedTree = (
@@ -1671,6 +1697,7 @@ export class ProcessReusePlanner {
 				sharedCache: request.validation?.sharedCache,
 				cacheVersion: request.validation?.cacheVersion,
 				cacheChanges: request.validation?.cacheChanges,
+				cacheDelta: request.validation?.cacheDelta,
 			},
 			async (validate): Promise<CompletedProcessPlan | undefined> => {
 				const checkedIds = new Set<Sha256Digest>(request.excludedCertificates);
@@ -1730,13 +1757,6 @@ export class ProcessReusePlanner {
 				: {}),
 			lookup: lookup(),
 		};
-	}
-	/** Publish unmatched replayable executions so useful work survives branch discard. */
-	async publishCompleted(
-		certificate: ProcessProvenanceCertificate,
-		acceptedTaints: readonly ProvenanceTaint[] = [],
-	): Promise<boolean> {
-		return certificateReplayable(certificate, acceptedTaints) && this.store.put(certificate);
 	}
 }
 interface ProcessInputView {
@@ -1883,12 +1903,6 @@ export class ProcessHandoffRegistry {
 	/** Retrieval hint for live records; `completedOnly` restricts to already-published entries. */
 	mayHaveExecutable(executablePath: string, completedOnly = false): boolean {
 		return this.mayHaveCommand(undefined, executablePath, completedOnly);
-	}
-	mayHaveAnyKey(keys: readonly Sha256Digest[], completedOnly = false): boolean {
-		for (const key of keys)
-			for (const record of this.byKey.get(key) ?? [])
-				if (!completedOnly || record.state.status === "completed" || record.delivered) return true;
-		return false;
 	}
 	mayHaveCommand(commandKey: string | undefined, executablePath: string, completedOnly = false): boolean {
 		for (const record of this.byExecutable.get(executablePath) ?? []) {

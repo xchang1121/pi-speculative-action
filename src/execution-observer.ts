@@ -714,7 +714,18 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 	let activeRead: Promise<void> | undefined;
 	const fences: { bytes: Buffer; view: DataView; offset: number }[] = [];
 	const enqueueBatch = () => {
-		const chunks = [...read()];
+		const chunks: Buffer[] = [];
+		let yielded = false;
+		try {
+			for (const chunk of read()) {
+				yielded ||= chunk.length > 0;
+				chunks.push(chunk);
+			}
+		} catch (error) {
+			// Preserve journal and cursor if the ring was transiently undrained before yielding any bytes.
+			if (!yielded && error instanceof Error && error.message === "execution_domain_unavailable:EAGAIN") throw error;
+			fail(error);
+		}
 		if (!chunks.length) return;
 		const bytes = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks);
 		if (bytes.length) fences.push({ bytes, view: new DataView(bytes.buffer, bytes.byteOffset, bytes.length), offset: 0 });
@@ -801,16 +812,10 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 	const reset = () => {
 		journal.length = 0;
 		releaseAccounting();
-		unsupportedCalls.clear();
-		calls.clear();
-		retired.clear();
-		lastDedupIdByPid.clear();
-		dedupRetiredById.clear();
-		deferred.clear();
-		seenStatsByPid.clear();
-		seenLinksByPid.clear();
-		seenMissingLinksByPid.clear();
-		executing.clear();
+		for (const map of [
+			unsupportedCalls, calls, retired, lastDedupIdByPid, dedupRetiredById,
+			deferred, seenStatsByPid, seenLinksByPid, seenMissingLinksByPid, executing,
+		]) map.clear();
 		fences.length = 0;
 	};
 	const fail = (error: unknown): never => {
@@ -1097,23 +1102,13 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 	};
 	const api = {
 		journal,
-		read() {
-			if (failure) throw failure;
-			try {
-				const config = speculativeConfig();
-				enqueueBatch();
-				while (advanceFrame(config)) { /* drain the fence */ }
-			} catch (error) {
-				fail(error);
-			}
-		},
 		async readAsync() {
 			while (activeRead) await activeRead;
 			if (failure) throw failure;
 			const run = (async () => {
+				enqueueBatch();
 				try {
 					const config = speculativeConfig();
-					enqueueBatch();
 					const slice = createEventLoopSlice();
 					while (advanceFrame(config)) {
 						const yieldPromise = slice();
@@ -1130,9 +1125,7 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 				if (activeRead === run) activeRead = undefined;
 			}
 		},
-		clear() {
-			reset();
-		},
+		clear: reset,
 	};
 	traceRecordFinalizer.register(api, accounting);
 	return api;
@@ -2122,15 +2115,7 @@ export function traceTail(
 			closed = true;
 			await reading?.catch(() => undefined);
 			await queued?.catch(() => undefined);
-			files.clear();
-			pathUses.clear();
-			parents.clear();
-			replaced.clear();
-			cwds.clear();
-			names.clear();
-			members.clear();
-			pending.clear();
-			live.clear();
+			for (const store of [files, pathUses, parents, replaced, cwds, names, members, pending, live]) store.clear();
 		},
 	};
 	return tail;
@@ -3243,18 +3228,6 @@ export async function observeExecution(
 	};
 }
 
-/** Whether writes reached `targets` within [since, until], or held one open to write by `until`. An unresolvable write counts. */
-export function writesWithin(
-	writes: readonly TracedWrite[],
-	targets: ReadonlySet<string>,
-	since: number,
-	until: number,
-): boolean {
-	return writes.some(
-		({ paths, at, endAt, opened }) =>
-			at <= until && (opened || (endAt ?? at) >= since) && (!paths || paths.some((target) => targets.has(target))),
-	);
-}
 function sharedObjectRole(observedPath: string, role: DependencyRole): DependencyRole {
 	return role === "input" && /(?:^|\/)lib[^/]*\.so(?:\.|$)/.test(observedPath) ? "shared_object" : role;
 }

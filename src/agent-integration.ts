@@ -43,7 +43,7 @@ import type { PatternAwareSettings, PatternAwareStore } from "./pattern-aware.ts
 import { createPatternPlanSource, patternAwareSettings } from "./pattern-aware.ts";
 import { piToolErrorSettlement } from "./pi-tool-invocation.ts";
 import { captureHostProcessIdentity } from "./process-context.mjs";
-import { asRecord, immutableSnapshot, isImmutableSnapshot, speculativeTempDir, stableValueHash } from "./primitives.ts";
+import { asRecord, immutableSnapshot, isImmutableSnapshot, speculativeTempDir, stableValueHash, withForegroundPriority } from "./primitives.ts";
 import { tryObserveResourceChanges } from "./resource-version.ts";
 import { ProvenanceCertificateStore } from "./reuse-store.ts";
 import type {
@@ -935,9 +935,10 @@ function assembleAgentExecutionHost(
 					}
 				},
 				reject: (output) => output.isError && output.exitCode === undefined,
-				writes: (paths) => {
+				writes: (paths, alreadyNotified) => {
 					service?.invalidate(paths);
-					executionGateway.notifyWrites(options.cwd, paths);
+					const remaining = alreadyNotified?.size ? paths.filter((p) => !alreadyNotified.has(p)) : paths;
+					if (remaining.length) executionGateway.notifyWrites(options.cwd, remaining);
 				},
 				observeNativeWorkspace: (call, key) => {
 					if (options.exclusiveExecutionWorlds || !key || actionSemantics.effect(key) !== "unbounded") return undefined;
@@ -951,9 +952,13 @@ function assembleAgentExecutionHost(
 							},
 						};
 					}
+					const notified = new Set<string>();
 					const stop = cursor.manager.onChange((changedPath, type) => {
 						if (type !== "unknown" && isExcludedWorkspacePath(changedPath)) return;
-						if (type !== "unknown") executionGateway.notifyWrites(options.cwd, [changedPath]);
+						if (type !== "unknown") {
+							notified.add(changedPath);
+							executionGateway.notifyWrites(options.cwd, [changedPath]);
+						}
 					});
 					return {
 						finish: () => {
@@ -965,6 +970,7 @@ function assembleAgentExecutionHost(
 							return {
 								mutated,
 								paths: delta.uncertain ? undefined : delta.paths,
+								alreadyNotified: notified,
 								uncertain: delta.uncertain || !cursor.watching,
 							};
 						},
@@ -1344,13 +1350,14 @@ function assembleAgentExecutionHost(
 				prior?.controller.abort();
 			}
 		},
-		execute: async (input, signal, executor) => {
+		execute: (input, signal, executor) => withForegroundPriority(async () => {
 			const issued = performance.now();
 			const finish = timeline.startToolWait(issued);
 			const turnID = input.turnID ?? "";
 			const activeTurn = turns.get(turnID);
 			if (input.id !== undefined) activeTurn?.launchedCallIDs.add(input.id);
 			const occurrence = input.id === undefined ? undefined : activeTurn?.previews.get(input.id)?.occurrence;
+			let schedulePrewarm = false;
 			try {
 				// The agent returns parallel calls in declaration order, regardless of completion order.
 				const ordinal = activeTurn && activeTurn.actualObservations.push(undefined) - 1;
@@ -1393,13 +1400,7 @@ function assembleAgentExecutionHost(
 						(executed?.served
 							? executed.effectFree !== true && isUnboundedActor
 							: (state.nativeMutated ?? isUnboundedActor));
-					if (!closed && (mutated || isUnboundedActor)) {
-						const admitSignal = taskAdmission.signal;
-						setImmediate(() => {
-							if (closed || admitSignal.aborted) return;
-							void executionGateway.prewarm(options.cwd);
-						});
-					}
+					schedulePrewarm = !closed && (mutated || isUnboundedActor);
 				}
 				const result = executed!;
 				occurrence?.admit.abort();
@@ -1526,8 +1527,15 @@ function assembleAgentExecutionHost(
 			} finally {
 				occurrence?.observed.resolve(undefined);
 				finish(performance.now());
+				if (schedulePrewarm && !closed) {
+					const admitSignal = taskAdmission.signal;
+					setImmediate(() => {
+						if (closed || admitSignal.aborted) return;
+						void executionGateway.prewarm(options.cwd);
+					});
+				}
 			}
-		},
+		}),
 		finishTurn,
 		reconcileActorOutput: async (turnID, toolCalls, tools) => {
 			if (closed) return;

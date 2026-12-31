@@ -1,7 +1,6 @@
 // @ts-check
 
 import fs from "node:fs";
-import { readFile } from "node:fs/promises";
 import os from "node:os";
 import { speculativeConfig } from "./config-schema.ts";
 import { sha256Digest } from "./primitives.ts";
@@ -48,17 +47,23 @@ const descriptorTypes = new Map([
  * readonly outputPipes?: readonly [boolean, boolean], readonly outputFlags?: readonly [number, number], readonly stackLimit?: string }} ProcessLaunchOptions */
 /** @typedef {Record<"dev" | "ino" | "mode" | "uid" | "gid" | "rdev", string>} RawStat */
 /** @typedef {readonly string[] & { readonly _checked?: readonly (readonly [import("node:fs").BigIntStats, string, DescriptorType] | undefined)[] }} CheckedDescriptors */
+/** @typedef {{
+ * readonly limits?: Buffer,
+ * readonly fdinfo?: readonly (string | undefined)[],
+ * readonly scheduling?: ProcessSchedulingContext
+ * }} PrefetchedProcessContext */
 /**
  * Verify that `/proc/<pid>/fd` holds only replayable stdio descriptors before any heavier inspection or store lookup.
  * @param {number} pid
  * @param {readonly string[]} [inheritedDescriptors]
  * @returns {CheckedDescriptors}
  */
-export function checkReplayableDescriptors(pid, inheritedDescriptors = fs.readdirSync(`/proc/${pid}/fd`)) {
+export function checkReplayableDescriptors(pid, inheritedDescriptors) {
+	const names = inheritedDescriptors ?? fs.readdirSync(`/proc/${pid}/fd`);
 	if (
-		inheritedDescriptors.some((name) => !/^\d+$/.test(name)) ||
-		!inheritedDescriptors.includes("1") ||
-		!inheritedDescriptors.includes("2")
+		names.some((name) => !/^\d+$/.test(name)) ||
+		!names.includes("1") ||
+		!names.includes("2")
 	)
 		throw new Error("held process has unmodeled inherited descriptors");
 	const root = `/proc/${pid}`;
@@ -66,7 +71,7 @@ export function checkReplayableDescriptors(pid, inheritedDescriptors = fs.readdi
 	/** @type {(readonly [import("node:fs").BigIntStats, string, DescriptorType] | undefined)[]} */
 	const checked = [undefined, undefined, undefined];
 	for (const fd of [0, 1, 2]) {
-		if (fd === 0 && !inheritedDescriptors.some((name) => Number(name) === 0)) continue;
+		if (fd === 0 && !names.some((name) => Number(name) === 0)) continue;
 		const metadata = fs.statSync(`${root}/fd/${fd}`, { bigint: true });
 		const type = descriptorTypes.get(metadata.mode & 0o170000n) ?? "other";
 		const endpoint = fs.readlinkSync(`${root}/fd/${fd}`);
@@ -80,7 +85,7 @@ export function checkReplayableDescriptors(pid, inheritedDescriptors = fs.readdi
 			throw new Error("held process descriptors are not replayable");
 		checked[fd] = [metadata, endpoint, type];
 	}
-	return Object.assign([...inheritedDescriptors], { _checked: checked });
+	return Object.assign([...names], { _checked: checked });
 }
 /**
  * Synchronous process execution context capture once native scheduling probing is initialized.
@@ -89,6 +94,7 @@ export function checkReplayableDescriptors(pid, inheritedDescriptors = fs.readdi
  * @param {boolean} [requireReplayable]
  * @param {typeof nativeFilesystem} [native]
  * @param {string} [statusText]
+ * @param {PrefetchedProcessContext} [prefetched]
  * @returns {ProcessExecutionContext}
  */
 export function captureProcessContextSync(
@@ -97,6 +103,7 @@ export function captureProcessContextSync(
 	requireReplayable = false,
 	native = nativeFilesystem,
 	statusText,
+	prefetched,
 ) {
 	if (requireReplayable) inheritedDescriptors = checkReplayableDescriptors(pid, inheritedDescriptors);
 	else if (
@@ -117,7 +124,7 @@ export function captureProcessContextSync(
 		const metadata = cached ? cached[0] : fs.statSync(`${root}/fd/${fd}`, { bigint: true });
 		const endpoint = cached ? cached[1] : fs.readlinkSync(`${root}/fd/${fd}`);
 		const type = cached ? cached[2] : (descriptorTypes.get(metadata.mode & 0o170000n) ?? "other");
-		const fdinfo = fs.readFileSync(`${root}/fdinfo/${fd}`, "utf8");
+		const fdinfo = prefetched?.fdinfo?.[fd] ?? fs.readFileSync(`${root}/fdinfo/${fd}`, "utf8");
 		const flags = /^flags:\s*([0-7]+)/m.exec(fdinfo)?.[1];
 		if (!flags) throw new Error(`held descriptor ${fd} flags unavailable`);
 		const parsedFlags = Number.parseInt(flags, 8) & ~0o2000000;
@@ -133,7 +140,7 @@ export function captureProcessContextSync(
 			...(type === "device" ? { endpoint } : {}),
 		};
 	});
-	/** @param {import("node:fs").BigIntStats} metadata @returns {RawStat} */
+	/** @param {Readonly<Record<"dev" | "ino" | "mode" | "uid" | "gid" | "rdev", bigint>>} metadata @returns {RawStat} */
 	const fields = (metadata) =>
 		/** @type {RawStat} */ (
 			Object.fromEntries(
@@ -144,7 +151,7 @@ export function captureProcessContextSync(
 			)
 		);
 	const status = statusText ?? fs.readFileSync(`${root}/status`, "utf8");
-	const limits = fs.readFileSync(`${root}/limits`, "utf8");
+	const rlimits = parseProcessLimitsBuffer(prefetched?.limits ?? fs.readFileSync(`${root}/limits`));
 	const shell = fs.statSync("/bin/sh", { bigint: true });
 	const uid = numbers(statusField(status, "Uid"));
 	const gid = numbers(statusField(status, "Gid"));
@@ -152,20 +159,11 @@ export function captureProcessContextSync(
 	if (uid.length !== 4 || gid.length !== 4) throw new Error("held process credentials are incomplete");
 	if (!groups.includes(gid[1])) groups.push(gid[1]);
 	groups.sort((left, right) => left - right);
-	const scheduling = resolveProcessScheduling(pid, status, native, () => fs.readFileSync(`${root}/stat`, "utf8"));
+	const scheduling = prefetched?.scheduling ?? resolveProcessScheduling(pid, status, native, () => fs.readFileSync(`${root}/stat`, "utf8"));
 	const semantic = {
 		executionDomain: "ptrace",
 		// Core's hard cap is confinement; observing it is guarded by the trace.
-		rlimits: limits
-			.trim()
-			.split("\n")
-			.slice(1)
-			.map((line) =>
-				line
-					.trim()
-					.split(/\s{2,}/)
-					.slice(0, line.startsWith("Max core file size") ? 2 : 3),
-			),
+		rlimits,
 		credentials: {
 			uid: uid[0],
 			euid: uid[1],
@@ -184,6 +182,32 @@ export function captureProcessContextSync(
 		umask: Number.parseInt(statusField(status, "Umask"), 8),
 		outputEndpoints,
 	};
+}
+/** @type {Buffer | undefined} */
+let lastLimitsRaw;
+/** @type {readonly (readonly string[])[] | undefined} */
+let lastLimits;
+/** @param {Buffer} raw */
+function parseProcessLimitsBuffer(raw) {
+	if (lastLimitsRaw && lastLimits && raw.length === lastLimitsRaw.length && raw.equals(lastLimitsRaw)) return lastLimits;
+	const rlimits = Object.freeze(
+		raw
+			.toString("utf8")
+			.trim()
+			.split("\n")
+			.slice(1)
+			.map((line) =>
+				Object.freeze(
+					line
+						.trim()
+						.split(/\s{2,}/)
+						.slice(0, line.startsWith("Max core file size") ? 2 : 3),
+				),
+			),
+	);
+	lastLimitsRaw = Buffer.from(raw);
+	lastLimits = rlimits;
+	return rlimits;
 }
 /**
  * @param {number} pid
@@ -274,22 +298,12 @@ function formatCpuList(mask) {
 /**
  * @param {number} pid
  * @param {typeof nativeFilesystem} [native]
+ * @param {string} [statusText]
  * @returns {ProcessSchedulingContext}
  */
-export function captureProcessSchedulingSync(pid, native = nativeFilesystem) {
+export function captureProcessSchedulingSync(pid, native = nativeFilesystem, statusText = undefined) {
 	const root = pid === process.pid ? "/proc/self" : `/proc/${pid}`;
-	const status = fs.readFileSync(`${root}/status`, "utf8");
-	return resolveProcessScheduling(pid, status, native, () => fs.readFileSync(`${root}/stat`, "utf8"));
-}
-/**
- * @param {number} pid
- * @returns {Promise<ProcessSchedulingContext>}
- */
-export async function captureProcessScheduling(pid) {
-	const native = nativeFilesystem ?? (await ensureNativeFilesystem().catch(() => undefined));
-	if (pid === process.pid) return captureProcessSchedulingSync(pid, native);
-	const root = `/proc/${pid}`;
-	const status = await readFile(`${root}/status`, "utf8");
+	const status = statusText ?? fs.readFileSync(`${root}/status`, "utf8");
 	return resolveProcessScheduling(pid, status, native, () => fs.readFileSync(`${root}/stat`, "utf8"));
 }
 /**
@@ -319,10 +333,8 @@ export function captureHostProcessIdentitySync(
  * @param {ProcessSchedulingContext} [scheduling]
  */
 export async function captureHostProcessIdentity(scheduling) {
-	const resolved =
-		scheduling ??
-		(process.platform === "linux" ? forkedProcessScheduling(await captureProcessScheduling(process.pid)) : undefined);
-	return captureHostProcessIdentitySync(resolved);
+	if (!scheduling && process.platform === "linux") await ensureNativeFilesystem().catch(() => undefined);
+	return captureHostProcessIdentitySync(scheduling);
 }
 /**
  * @template {{ readonly policy: number, readonly priority: number, readonly nice?: number }} T
