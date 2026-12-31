@@ -313,7 +313,9 @@ export async function executionDomainCollector(binary: string) {
 						objects.set(`${dev}:${ino}`, [dev, ino]);
 					}
 					return { version, objects, memfdDev };
-				} catch {
+				} catch (error) {
+					if (error instanceof Error && error.message.endsWith(":ERANGE") && (deltaExpiredThrough === undefined || since > deltaExpiredThrough))
+						deltaExpiredThrough = since;
 					return;
 				}
 			};
@@ -464,14 +466,13 @@ export async function executionDomainCollector(binary: string) {
 						}
 					}
 					if (cached.length) {
-						const currentVer = queryVersion();
 						const buckets: Array<{ items: typeof cached; min?: bigint; forceFull: boolean }> = [
 							{ items: [], forceFull: true },
 							{ items: [], forceFull: false },
 						];
 						for (const item of cached) {
 							const v = admittedObjects.get(item.key)!.version;
-							const b = buckets[(deltaExpiredThrough !== undefined && v <= deltaExpiredThrough) || (currentVer !== undefined && currentVer > v && currentVer - v > 32000n) ? 0 : 1]!;
+							const b = buckets[deltaExpiredThrough !== undefined && v <= deltaExpiredThrough ? 0 : 1]!;
 							b.items.push(item);
 							if (b.min === undefined || v < b.min) b.min = v;
 						}

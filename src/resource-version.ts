@@ -3136,20 +3136,34 @@ export class ResourceInputSession {
 			this.persistence,
 		);
 	}
+	private lazyCatalog<T>(root: string, load: (manager: ResourceVersionManager, limit: number) => Promise<T>) {
+		const manager = this.root(root);
+		const store = this.configuration.store;
+		let catalog: Promise<T> | undefined;
+		return {
+			get: () => {
+				if (!catalog) {
+					const limit = Math.min(store.limits.maxCertificates, speculativeConfig().filesystem.maxHistoryEntries);
+					const pending = manager
+						.assertPersistentStore()
+						.then(() => load(manager, limit))
+						.catch((error) => {
+							if (catalog === pending) catalog = undefined;
+							throw error;
+						});
+					catalog = pending;
+				}
+				return catalog;
+			},
+			reset: () => {
+				catalog = undefined;
+			},
+		};
+	}
 	private targetRecords(root: string, signal: AbortSignal, maxCached = Infinity) {
 		const manager = this.root(root);
 		const store = this.configuration.store;
-		let catalog: ReturnType<ProvenanceCertificateStore["inputPathIndex"]> | undefined;
-		const getCatalog = () => {
-			if (!catalog) {
-				const limit = Math.min(store.limits.maxCertificates, speculativeConfig().filesystem.maxHistoryEntries);
-				const pending = manager.assertPersistentStore()
-					.then(() => store.inputPathIndex(manager.root, limit, signal, false))
-					.catch((error) => { if (catalog === pending) catalog = undefined; throw error; });
-				catalog = pending;
-			}
-			return catalog;
-		};
+		const catalog = this.lazyCatalog(root, (owner, limit) => store.inputPathIndex(owner.root, limit, signal, false));
 		const records = new Map<Sha256Digest, Promise<StoredInputVersion | undefined>>();
 		return {
 			manager,
@@ -3157,8 +3171,8 @@ export class ResourceInputSession {
 				sharePromise(records, id, () => store.getInputVersion(id, signal), maxCached),
 			candidates: async (target: string, contentOnly = false) => {
 				const resolved = filesystemPathKey(path.resolve(manager.root, target));
-				if (await store.drainPendingInputsForPath?.(manager.root, resolved, contentOnly, signal)) catalog = undefined;
-				return (await getCatalog())(resolved, contentOnly);
+				if (await store.drainPendingInputsForPath?.(manager.root, resolved, contentOnly, signal)) catalog.reset();
+				return (await catalog.get())(resolved, contentOnly);
 			},
 		};
 	}
@@ -3187,6 +3201,7 @@ export class ResourceInputSession {
 	reader(root: string, signal: AbortSignal, retain = (token: ResourceVersionToken) => { this.lifecycle.own({ dispose: token.release }); }) {
 		const { manager, candidates, loadRecord } = this.targetRecords(root, signal);
 		const store = this.configuration.store;
+		const prepared = this.lazyCatalog(root, (owner, limit) => store.preparedInputIndex(owner.root, limit, signal, false));
 		const restored = new Map<string, Promise<ResourceVersionToken | undefined>>();
 		const session = this;
 		const restoreLeased = async (
@@ -3207,6 +3222,22 @@ export class ResourceInputSession {
 			return { token, retry: names.length > 1 };
 		});
 		return async function* (target?: string, preparation?: PreparationLookup, contentOnly = false) {
+			if (preparation && !session.persistence.inputs && typeof store.preparedInputIndex === "function") {
+				if (!preparation.binding) return;
+				const prepKey = digestObject(preparation.key);
+				if (await store.drainPendingInputsForPreparation?.(manager.root, preparation.binding, prepKey, signal))
+					prepared.reset();
+				for (const id of (await prepared.get())(preparation.binding, prepKey)) {
+					signal.throwIfAborted();
+					store.signal.throwIfAborted();
+					const record = await loadRecord(id);
+					if (!record) continue;
+					if (!parseVerifiedIfPrepared(record, manager.root, preparation)) continue;
+					const token = await restoreLeased(record, preparation);
+					if (token) yield token;
+				}
+				return;
+			}
 			if (target === undefined || preparation || session.persistence.inputs) {
 				for await (const { token } of manager.recover(() => session.remainingBytes, { signal, target, preparation })) {
 					retain(token);
@@ -4080,11 +4111,25 @@ async function fingerprintDependencies(
 				filesRead: children.reduce((total, child) => total + child.filesRead, 0),
 			};
 		}
-		if (validationCachedDir)
-			return { ...fingerprintDirectory(info, realTarget, validationCachedDir, [], needStamp), bytesRead: 0, filesRead: 0 };
+		if (validationCachedDir) {
+			return {
+				...fingerprintDirectory(info, realTarget, validationCachedDir, [], needStamp),
+				bytesRead: 0,
+				filesRead: 0,
+			};
+		}
 		if (supplied && "names" in supplied && supplied.names) {
-			retainEntry({ type: "directory", entries: supplied.names, computation: supplied.computation, metadata: { dependency, computation: supplied.computation } });
-			return { ...fingerprintDirectory(info, realTarget, supplied.names, [], needStamp), bytesRead: 0, filesRead: 0 };
+			retainEntry({
+				type: "directory",
+				entries: supplied.names,
+				computation: supplied.computation,
+				metadata: { dependency, computation: supplied.computation },
+			});
+			return {
+				...fingerprintDirectory(info, realTarget, supplied.names, [], needStamp),
+				bytesRead: 0,
+				filesRead: 0,
+			};
 		}
 		const directory = await captureFilesystemDirectory(target, {
 			view: filesystem,
@@ -4102,23 +4147,27 @@ async function fingerprintDependencies(
 						? []
 						: await mapFilesystem(
 								[...selected].sort((left, right) => left.name.localeCompare(right.name)),
-								async (entry) => ({
-									name: entry.name,
-									...(await fingerprintPath(
+								async (entry) => {
+									const child = await fingerprintPath(
 										path.join(target, entry.name),
 										scope,
 										dependency,
 										descendants,
 										scope !== "entries",
 										realTarget,
-									)),
-								}),
+									);
+									return { name: entry.name, ...child };
+								},
 							);
 				return { names: selected.map((entry) => entry.name), children };
 			},
 		});
 		const { names, children } = directory.value!;
-		retainEntry({ type: "directory", entries: names, computation: groupComputation(directory.computation) });
+		retainEntry({
+			type: "directory",
+			entries: names,
+			computation: groupComputation(directory.computation),
+		});
 		return {
 			...fingerprintDirectory(directory.info, realTarget, names, children, needStamp),
 			bytesRead: children.reduce((total, child) => total + child.bytesRead, 0),

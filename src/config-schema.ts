@@ -186,7 +186,7 @@ export const DEFAULT_SPECULATIVE_CONFIG = deepFreeze({
 		drafterEnabled: true,
 		candidateLimit: 1,
 		maxConcurrentActions: 8,
-		completedProcesses: 512,
+		completedProcesses: 64,
 		inputDistanceRange: 1024,
 		resourceCacheMaxEntries: 512,
 		resourceCacheMaxBytes: 268435456,

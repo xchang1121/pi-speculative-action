@@ -1268,13 +1268,22 @@ export function diffWorkspaceStructures(
 	}
 	if (changedNames.size === 0) return { effects: Object.freeze([]), complete: true };
 	const names = [...changedNames].sort();
+	const allSingleLink = [...byPath.keys()].every((rel) => {
+		const prev = before.entries.get(rel), cur = after.entries.get(rel);
+		return (
+			(!cur || cur.kind !== "file" || (cur.links === 1 && !cur.aliases)) &&
+			(!prev || prev.kind !== "file" || (prev.links === 1 && !prev.aliases))
+		);
+	});
 	const buildAnchors = (snapshot: WorkspaceStructureSnapshot) => {
 		const result = new Map<string, string>();
-		for (const [name, entry] of snapshot.entries) {
-			if (!name || entry.kind !== "file" || !entry.object || !neededObjects.has(entry.object)) continue;
+		const visit = (name: string, entry: WorkspaceStructureEntry | undefined) => {
+			if (!name || entry?.kind !== "file" || !entry.object || !neededObjects.has(entry.object)) return;
 			const prev = result.get(entry.object);
 			if (prev === undefined || name < prev) result.set(entry.object, name);
-		}
+		};
+		if (allSingleLink) for (const name of names) visit(name, snapshot.entries.get(name));
+		else for (const [name, entry] of snapshot.entries) visit(name, entry);
 		return result;
 	};
 	let originals: Map<string, string> | undefined;
@@ -1328,10 +1337,8 @@ export function diffWorkspaceStructures(
 						.sort(),
 				};
 			if (current?.kind === "file" && current.object) {
-				originals ??= buildAnchors(before);
-				results ??= buildAnchors(after);
-				const original = originals.get(current.object);
-				const anchor = original ?? results.get(current.object)!;
+				const original = originals!.get(current.object);
+				const anchor = original ?? results!.get(current.object)!;
 				if (original !== undefined || anchor !== relativePath) {
 					if (!byPath.has(anchor))
 						return {
@@ -1671,13 +1678,16 @@ function findInheritedBeforeObject(
 	snapshot: WorkspaceStructureSnapshot,
 	cache: { map?: Map<string, string> },
 	objectId: string | undefined,
+	changedPaths?: Iterable<string>,
 ): string | undefined {
 	if (!objectId) return undefined;
 	if (!cache.map) {
 		const map = new Map<string, string>();
-		for (const [name, entry] of snapshot.entries) {
-			if (name && entry.kind === "file" && entry.object && !map.has(entry.object)) map.set(entry.object, name);
-		}
+		const record = (name: string, entry: WorkspaceStructureEntry | undefined) => {
+			if (name && entry?.kind === "file" && entry.object && !map.has(entry.object)) map.set(entry.object, name);
+		};
+		if (changedPaths) for (const name of changedPaths) record(name, snapshot.entries.get(name));
+		else for (const [name, entry] of snapshot.entries) record(name, entry);
 		cache.map = map;
 	}
 	return cache.map.get(objectId);
@@ -1688,6 +1698,7 @@ function matchDigestFileCandidate(
 	beforeEntry: WorkspaceStructureEntry | undefined,
 	afterEntry: WorkspaceStructureEntry | undefined,
 	relativePath: string,
+	changedPaths?: Iterable<string>,
 ):
 	| readonly [
 			Extract<WorkspaceStructureEntry, { readonly kind: "file" }>,
@@ -1708,7 +1719,7 @@ function matchDigestFileCandidate(
 		return undefined;
 	if (beforeEntry.object && beforeEntry.object === afterEntry.object) return [beforeEntry, afterEntry, "set_metadata"];
 	// An object inherited from another existing file (`mv B A`) must preserve B's object anchor instead of creating a new inode.
-	const inherited = findInheritedBeforeObject(before, beforeCache, afterEntry.object);
+	const inherited = findInheritedBeforeObject(before, beforeCache, afterEntry.object, changedPaths);
 	if (inherited !== undefined && inherited !== relativePath) return undefined;
 	return [beforeEntry, afterEntry, "replace_metadata"];
 }
@@ -4372,7 +4383,13 @@ export class WorkspaceSandboxService {
 				refreshSignal?.throwIfAborted();
 				if (refreshed) {
 					captured = refreshed.captured; capturedAtMs = refreshed.capturedAtMs;
-					const patched = patchLiveOverlayCache(cached.original, isLive ? cached.liveOverlayCache : undefined, refreshed.captured, refreshed.changed, refreshed.removed);
+					const patched = patchLiveOverlayCache(
+						cached.original,
+						isLive && (!thinkfsGeneration || cached.thinkfsGeneration?.storeRoot === thinkfsGeneration.storeRoot) ? cached.liveOverlayCache : undefined,
+						refreshed.captured,
+						refreshed.changed,
+						refreshed.removed,
+					);
 					original = patched.original;
 					if (isLive) liveOverlayCache = patched.cache;
 					if (captureContent) {
@@ -4416,11 +4433,15 @@ export class WorkspaceSandboxService {
 			let activeBaseline = canReuseHost && cached && scan === "unchanged" ? cached : undefined;
 			if (isLive || canStoreContent) {
 				if (isLive) {
+					const reusablePrior =
+						canReuseHost && cached && (!thinkfsGeneration || cached.thinkfsGeneration?.storeRoot === thinkfsGeneration.storeRoot)
+							? cached
+							: undefined;
 					liveOverlayCache ??= buildLiveOverlayCache(
 						original,
 						false,
 						driver === "thinkfs",
-						narrowThinkfsBindingPaths(cached?.original, cached?.liveOverlayCache, original, thinkfsGeneration?.isInitialStoreBaseline),
+						narrowThinkfsBindingPaths(reusablePrior, captured, original, sourceRoot, thinkfsGeneration?.isInitialStoreBaseline),
 					);
 				}
 				activeBaseline = this.storeSourceBaseline(watchKey, {
@@ -5140,7 +5161,7 @@ export class WorkspaceSandboxService {
 						candidateBaseline.original,
 						false,
 						liveDriver === "thinkfs",
-						narrowThinkfsBindingPaths(undefined, undefined, candidateBaseline.original, candidateBaseline.thinkfsGeneration?.isInitialStoreBaseline),
+						candidateBaseline.thinkfsGeneration?.isInitialStoreBaseline ? new Set() : "all",
 					));
 					const stillFresh = () => this.isLiveBaselineClean(watchKey, candidateBaseline, versions);
 					let handoffValid = false;
@@ -5490,7 +5511,7 @@ async function captureWorkspaceChanges(
 			await assertNoSymlinkPath(workspace.sandboxRoot, sandboxTarget, capture);
 			const beforeEntry = before.entries.get(resource), afterEntry = after.entries.get(resource);
 			const beforeState = workspace.baselineFrontier.has(resource) ? workspace.baselineFrontier.get(resource) : await workspace.readBase(resource);
-			const sameContent = matchDigestFileCandidate(before, beforeObjectCache, beforeEntry, afterEntry, resource);
+			const sameContent = matchDigestFileCandidate(before, beforeObjectCache, beforeEntry, afterEntry, resource, transitions.paths);
 			if (beforeState && sameContent) {
 				const afterDigest = await captureFileDigest(sandboxTarget, maxBytes, undefined, false);
 				if (afterDigest.bytesRead === sameContent[1].size && `sha256:${afterDigest.hash}` === contentDigest(beforeState.content))
@@ -5897,27 +5918,46 @@ function buildLiveOverlayCache(
 	};
 }
 function narrowThinkfsBindingPaths(
-	priorOriginal: ReadonlyMap<string, BigIntStats> | undefined,
-	priorCache: LiveOverlayBaselineCache | undefined,
+	prior: SourceBaselineEntry | undefined,
+	captured: WorkspaceCapturedVersions,
 	original: ReadonlyMap<string, BigIntStats>,
+	sourceRoot: string,
 	isInitialStoreBaseline?: boolean,
 ): "all" | Set<string> {
 	if (isInitialStoreBaseline) return new Set();
-	const inherited = priorOriginal && priorCache?.thinkfsPhysical ? (priorCache.bindings?.rows?.keys() ?? priorCache.bindings?.paths) : undefined;
+	const priorCache = prior?.liveOverlayCache;
+	const inherited =
+		prior && priorCache?.thinkfsPhysical && priorCache.bindings?.rows !== null
+			? (priorCache.bindings?.rows?.keys() ?? priorCache.bindings?.paths)
+			: undefined;
 	if (!inherited || inherited === "all") return "all";
+	const priorRoot = prior!.original.get(""), nextRoot = original.get("");
+	if (!priorRoot || !nextRoot || priorRoot.dev !== nextRoot.dev || priorRoot.ino !== nextRoot.ino) return "all";
 	const nextPaths = new Set<string>();
 	for (const rel of inherited) if (original.has(rel)) nextPaths.add(rel);
 	const replacedDirs: string[] = [], dirtyHardlinkInos = new Set<bigint>();
-	for (const [rel, prev] of priorOriginal!) {
+	for (const [rel, prev] of prior!.original) {
 		if (!rel) continue;
 		const next = original.get(rel);
-		if (prev.isDirectory()) { if (!next?.isDirectory() || next.dev !== prev.dev || next.ino !== prev.ino) replacedDirs.push(rel); }
-		else if (prev.nlink > 1n && (!next || !sameObservedNonAtimeStat(prev, next))) dirtyHardlinkInos.add(prev.ino);
+		if (prev.isDirectory()) {
+			if (!next?.isDirectory() || next.dev !== prev.dev || next.ino !== prev.ino) replacedDirs.push(rel);
+		} else if (prev.nlink > 1n && (!next || !sameObservedNonAtimeStat(prev, next))) {
+			dirtyHardlinkInos.add(prev.ino);
+		}
 	}
 	const preservesHardlinks = Boolean(priorCache!.preservesHardlinks);
 	for (const [rel, st] of original) {
-		const prev = rel ? priorOriginal!.get(rel) : undefined;
-		if (rel && (!prev || !sameObservedNonAtimeStat(prev, st) || (!st.isDirectory() && st.nlink > 1n && !preservesHardlinks) || dirtyHardlinkInos.has(st.ino) || replacedDirs.some((d) => rel.startsWith(`${d}/`))))
+		if (!rel) continue;
+		const prev = prior!.original.get(rel);
+		if (
+			!prev ||
+			!sameObservedNonAtimeStat(prev, st) ||
+			!settledFilesystemStat(prev, prior!.capturedAtMs, sourceRoot) ||
+			(st.isSymbolicLink() && prior!.captured.entries.get(rel)?.captured.link !== captured.entries.get(rel)?.captured.link) ||
+			(!st.isDirectory() && st.nlink > 1n && !preservesHardlinks) ||
+			dirtyHardlinkInos.has(st.ino) ||
+			replacedDirs.some((d) => rel.startsWith(`${d}${path.sep}`))
+		)
 			nextPaths.add(rel);
 	}
 	return nextPaths;
@@ -5937,7 +5977,7 @@ function patchLiveOverlayCache(
 	}
 	if (!priorCache) return { original };
 	const preservesHardlinks = Boolean(priorCache.preservesHardlinks), thinkfsPhysical = Boolean(priorCache.thinkfsPhysical);
-	const inherited = priorCache.bindings?.rows?.keys() ?? priorCache.bindings?.paths;
+	const inherited = priorCache.bindings?.rows === null ? undefined : (priorCache.bindings?.rows?.keys() ?? priorCache.bindings?.paths);
 	let paths: "all" | Set<string> = "all";
 	if (inherited && inherited !== "all") {
 		paths = new Set();
@@ -7138,7 +7178,7 @@ async function createWorkspaceTransactionDriver(
 			for (const relativePath of filePaths) {
 				const beforeEntry = before.entries.get(relativePath);
 				const afterEntry = after.entries.get(relativePath);
-				if (matchDigestFileCandidate(before, beforeObjectCache, beforeEntry, afterEntry, relativePath)) continue;
+				if (matchDigestFileCandidate(before, beforeObjectCache, beforeEntry, afterEntry, relativePath, settled.transitions.paths)) continue;
 				if (beforeEntry?.kind === "file") beforeEstimate += beforeEntry.size;
 				if (afterEntry?.kind === "file") afterEstimate += afterEntry.size;
 				if (Math.max(beforeEstimate, afterEstimate) > maxTreeBytes)
@@ -7163,7 +7203,7 @@ async function createWorkspaceTransactionDriver(
 						)
 							return (firstFailure = `overlapping_workspace_before:${relativePath}`);
 						const entry = after.entries.get(relativePath);
-						const sameContent = matchDigestFileCandidate(before, beforeObjectCache, beforeEntry, entry, relativePath);
+						const sameContent = matchDigestFileCandidate(before, beforeObjectCache, beforeEntry, entry, relativePath, settled.transitions.paths);
 						if (sameContent) {
 							const beforeDigest = await beforeView.digest(relativePath);
 							signal?.throwIfAborted();

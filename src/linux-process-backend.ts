@@ -159,8 +159,8 @@ import type {
 	ValidatedPathProof,
 } from "./process-reuse.ts";
 import {
-	buildDirectoryDependency,
 	captureAbsenceDependency,
+	buildDirectoryDependency,
 	captureDirectoryDependency,
 	createSharedValidationCache,
 	describeStaleDependency,
@@ -736,7 +736,6 @@ export class SessionWriteIndex {
 	private readonly unsafeWriters = new Set<IndexedWriterRecord>();
 	private readonly untrackedWrites = makeBucket<{ readonly span: WriteSpan }>();
 	private readonly privateByPath = new Map<string, WriteBucket<{ readonly span: WriteSpan }>>();
-	private readonly privateDescByDir = new Map<string, WriteBucket<{ readonly span: WriteSpan }>>();
 	private readonly wsTrie: WsNode = { path: "", subOpen: 0, subMax: -Infinity };
 	private readonly specialWs = makeBucket<WsEntry>();
 	private readonly allNaming = makeBucket<WsEntry>();
@@ -877,27 +876,22 @@ export class SessionWriteIndex {
 			} else {
 				const operands: { readonly path: string; readonly followFinal: boolean }[] = [];
 				let sawExternal = false, sawExcluded = false, sawIncluded = false;
-				const addPrivateDesc = (rawPath: string) => {
-					for (let dir = parentPosixIndexKey(normalizeIndexKey(rawPath)); dir !== undefined; dir = parentPosixIndexKey(dir)) {
-						let dirBucket = this.privateDescByDir.get(dir);
-						if (!dirBucket) this.privateDescByDir.set(dir, (dirBucket = makeBucket()));
-						addBucket(dirBucket, { span }, isOpen);
-					}
+				const recordPrivatePath = (rawPath: string) => {
+					const key = normalizeIndexKey(rawPath);
+					let bucket = this.privateByPath.get(key);
+					if (!bucket) this.privateByPath.set(key, (bucket = makeBucket()));
+					addBucket(bucket, { span }, isOpen);
 				};
 				for (let slot = 0; slot < write.paths.length; slot++) {
 					const rawTarget = write.paths[slot];
 					if (!rawTarget) continue;
-					const key = normalizeIndexKey(rawTarget);
-					let bucket = this.privateByPath.get(key);
-					if (!bucket) this.privateByPath.set(key, (bucket = makeBucket()));
-					addBucket(bucket, { span }, isOpen);
+					recordPrivatePath(rawTarget);
 					if (write.paths.length > 1) rec.movedPaths.add(rawTarget);
 					if (write.replacesEntry) rec.replacedPaths.add(rawTarget);
 					if (write.naming === "symlink") rec.createdSymlinks.add(rawTarget);
 					const rawRel = this.wsOperand(rawTarget);
 					if (rawRel === undefined) {
 						sawExternal = true;
-						addPrivateDesc(rawTarget);
 					} else {
 						operands.push({ path: rawRel, followFinal: write.followFinal?.[slot] ?? true });
 						if (isCleanRel(rawRel) && hasExcludedSegment(rawRel, this.excludedSegments)) sawExcluded = true;
@@ -910,7 +904,7 @@ export class SessionWriteIndex {
 					if (write.resolvedPaths?.length) {
 						for (const p of write.resolvedPaths) {
 							rec.contentPaths.add(p);
-							if (this.wsOperand(p) === undefined) addPrivateDesc(p);
+							if (this.wsOperand(p) === undefined) recordPrivatePath(p);
 						}
 					} else for (const p of write.paths) if (p) rec.rawContentPaths.add(p);
 				}
@@ -1111,11 +1105,22 @@ export class SessionWriteIndex {
 			if (rec?.createdSymlinks.size && !rec.dropped) { foreignCreatedSymlink = true; break; }
 		}
 		if (!this.privateByPath.size && !foreignCreatedSymlink) return undefined;
+		let descDirs: Set<string> | undefined;
 		const overlapsPath = (candidate: string, includeDescendants = false): boolean => {
 			const norm = normalizeIndexKey(candidate);
 			if (includeDescendants) {
 				if (foreignCreatedSymlink) return true;
-				if (scanBucket(this.privateDescByDir.get(norm), fromBound, untilBound, isForeignPriv, () => true)) return true;
+				if (!descDirs) {
+					descDirs = new Set();
+					for (const [k, bucket] of this.privateByPath) {
+						if (this.wsOperand(k) !== undefined || !scanBucket(bucket, fromBound, untilBound, isForeignPriv, () => true)) continue;
+						for (let d = parentPosixIndexKey(k); d !== undefined; d = parentPosixIndexKey(d)) {
+							if (descDirs.has(d)) break;
+							descDirs.add(d);
+						}
+					}
+				}
+				if (descDirs.has(norm)) return true;
 			}
 			for (let cur: string | undefined = norm; cur !== undefined; cur = parentPosixIndexKey(cur))
 				if (scanBucket(this.privateByPath.get(cur), fromBound, untilBound, isForeignPriv, () => true)) return true;
@@ -1461,9 +1466,6 @@ function buildSealedChildSummary(
 interface PreparedProcess {
 	readonly computation: ProcessComputation;
 	readonly request: ProcessExecutionRequest;
-	readonly prototype: ExecPrototype;
-	readonly scheduling: ProcessSchedulingContext;
-	readonly hostIdentityDigest: Sha256Digest;
 	readonly reservation: { kind: "work"; readonly key: Sha256Digest; readonly work: ProcessHandoff; readonly joined: boolean };
 	readonly takeReservation: () => PreparedProcess["reservation"];
 	readonly release: () => void;
@@ -2292,10 +2294,9 @@ export class LinuxProcessReuseBackend {
 	private async topLevelPrototype(
 		invocation: ToolProcessInvocation, request: ProcessExecutionRequest, projection: ExecutionPathProjection,
 		environment = definedProcessEnvironment(request.environment), scheduling?: ProcessSchedulingContext,
-		preCapturedDynamic?: ReturnType<typeof captureHostProcessIdentitySync>,
 	) {
-		const resolved = preCapturedDynamic?.scheduling ?? scheduling ?? forkedProcessScheduling(await captureProcessScheduling(process.pid));
-		const dynamic = preCapturedDynamic ?? captureHostProcessIdentitySync(resolved);
+		const resolved = scheduling ?? forkedProcessScheduling(await captureProcessScheduling(process.pid));
+		const dynamic = captureHostProcessIdentitySync(resolved);
 		const platform = this.resolvedPlatformFingerprint ?? (await this.resolvePlatformFingerprint());
 		return {
 			prototype: await topLevelProcessPrototype(invocation, request, environment, projection, platform, dynamic),
@@ -2607,28 +2608,14 @@ export class LinuxProcessReuseBackend {
 			const sourceRoot = path.resolve(options.sourceRoot);
 			const projection = new ExecutionPathProjection({ sourceRoot, workspaceRoot: sourceRoot });
 			const channel = controlledSubcomputeChannel(request.environment);
-			const topCommandKey = processCommandKey(invocation.shell, [invocation.shell, ...shellArguments(invocation, request.command)]);
-			const cached =
-				this.handoffs.mayHaveCommand(topCommandKey, invocation.shell, true) ||
-				(this.store.inspectAvailabilityFast(invocation.shell, () => topCommandKey, request.signal) ??
-					(await TimelineInterval.outside(() => this.store.mayHaveCertificates(invocation.shell, request.signal))));
-			const capturedDynamic = !cached && canAdopt ? captureHostProcessIdentitySync() : undefined;
+			const cached = await TimelineInterval.outside(async () => this.handoffs.mayHaveExecutable(invocation.shell, true) ||
+				this.store.mayHaveCertificates(invocation.shell, request.signal));
 			const prepare = () => this.topLevelPrototype(invocation, request, projection);
 			// Only an existing lookup owns preparation time. The native cold path keeps its original clock.
-			const identity = cached ? (await TimelineInterval.outside(() => TimelineInterval.collect(prepare))).output : undefined;
-			const prototype: ExecPrototype | (() => Promise<ExecPrototype | undefined>) | undefined = canAdopt
-				? (identity?.prototype ??
-					(() =>
-						this.topLevelPrototype(
-							invocation,
-							{ ...request, signal: publishSignal },
-							projection,
-							undefined,
-							capturedDynamic?.scheduling,
-							capturedDynamic,
-						).then((r) => r.prototype)))
-				: undefined;
-			const scheduling = canAdopt ? (identity?.scheduling ?? capturedDynamic?.scheduling) : undefined;
+			const identity = cached ? (await TimelineInterval.outside(() => TimelineInterval.collect(prepare))).output
+				: canAdopt ? await prepare() : undefined;
+			const prototype = canAdopt ? identity?.prototype : undefined;
+			const scheduling = canAdopt ? identity?.scheduling : undefined;
 			const lease = nativeObs?.lease ?? new ComputationLease();
 			const release = () => this.handoffs.withdrawOwner(lease);
 			lifetime.defer(release);
@@ -2717,11 +2704,7 @@ export class LinuxProcessReuseBackend {
 			const canPublishCompleted = Boolean(actorScope) || speculativeConfig().processReuse.persistCompletedCertificates;
 			const topReservation: ProcessReservation | undefined =
 				top && keys ? { weakKey: keys.weakKey, commandKey: keys.commandKey, work: top }
-				: typeof prototype === "object" && !request.signal?.aborted ? this.reserveHandoff(prototype, actorScope, lease, publishSignal) : undefined;
-			const rootSlot: { reservation?: ProcessReservation; canReserve: boolean } = {
-				reservation: topReservation,
-				canReserve: !topReservation && typeof prototype === "function",
-			};
+				: prototype && !request.signal?.aborted ? this.reserveHandoff(prototype, actorScope, lease, publishSignal) : undefined;
 			top ??= topReservation?.work;
 			const mayIntercept =
 				canAdopt ||
@@ -2758,9 +2741,7 @@ export class LinuxProcessReuseBackend {
 					readonly onChildSealed?: (depCert: DynamicDependencyCertificate, obs: ExecutionObservation, ephemeral?: ReadonlySet<string>) => void;
 				},
 			) => {
-				const platformFingerprint =
-					(typeof prototype === "object" ? prototype.platformFingerprint : undefined) ??
-					(await this.resolvePlatformFingerprint());
+				const platformFingerprint = prototype?.platformFingerprint ?? (await this.resolvePlatformFingerprint());
 				const observed = await observeExecutionInterval(
 					spec.snap,
 					{ ...spec, platformFingerprint, controlledSocket: channel },
@@ -2840,20 +2821,6 @@ export class LinuxProcessReuseBackend {
 			};
 			const childLeases: ComputationLease[] = [];
 			const promoteCleanChildren: (() => void)[] = [];
-			const deliverReservation = (
-				slot: { reservation?: ProcessReservation; canReserve: boolean },
-				resolveProto: () => Promise<ExecPrototype | undefined>,
-				resLease: ComputationLease,
-				resDemand: ComputationLease,
-			) => {
-				if (slot.reservation) { this.markDelivered(slot.reservation.work); return; }
-				if (!slot.canReserve || !actorScope) return;
-				void resolveProto().then((resolved) => {
-					if (!resolved || !slot.canReserve || publishSignal.aborted) return;
-					const res = this.reserveHandoff(resolved, actorScope, resLease, publishSignal, resDemand);
-					if (res) { slot.reservation = res; this.markDelivered(res.work); }
-				}).catch(() => undefined);
-			};
 			try {
 			if (mayIntercept) {
 				const boundary = await this.heldBoundary();
@@ -2873,25 +2840,32 @@ export class LinuxProcessReuseBackend {
 					const childDemand = new ComputationLease();
 					const since = proof.version();
 					const startedAt = performance.now();
-					const slot: { reservation?: ProcessReservation; canReserve: boolean } = {
-						reservation: child.prototype ? this.reserveHandoff(child.prototype, actorScope, childLease, publishSignal, childDemand) : undefined,
-						canReserve: true,
-					};
+					let reservation = child.prototype
+						? this.reserveHandoff(child.prototype, actorScope, childLease, publishSignal, childDemand)
+						: undefined;
+					let canReserve = true;
 					return (_durationMs, clock) => {
 						if (!clock || publishSignal.aborted || replayed.has(pid)) {
-							slot.canReserve = false;
-							this.handoffs.withdraw(slot.reservation?.work);
+							canReserve = false;
+							this.handoffs.withdraw(reservation?.work);
 							return;
 						}
 						if (!hasNonAtimeWorkspaceMutation(rootWatch, since) && canPublishCompleted && actorScope) {
 							promoteCleanChildren.push(() => {
-								if (slot.canReserve && !publishSignal.aborted)
-									deliverReservation(slot, () => child.resolve(), childLease, childDemand);
+								if (!canReserve || publishSignal.aborted) return;
+								if (reservation) { this.markDelivered(reservation.work); return; }
+								void child.resolve().then((resolved) => {
+									if (!resolved || !canReserve || publishSignal.aborted) return;
+									const res = this.reserveHandoff(resolved, actorScope, childLease, publishSignal, childDemand);
+									if (!res) return;
+									reservation = res;
+									this.markDelivered(res.work);
+								}).catch(() => undefined);
 							});
 						}
 						const releaseChannelRef = channel?.retain();
 						const currentChildSignal = () =>
-							slot.reservation ? AbortSignal.any([publishSignal, slot.reservation.work.signal]) : publishSignal;
+							reservation ? AbortSignal.any([publishSignal, reservation.work.signal]) : publishSignal;
 						childStage2.push({
 							demand: childDemand,
 							promise: this.schedulePromotablePublication(childDemand, async () => {
@@ -2919,7 +2893,7 @@ export class LinuxProcessReuseBackend {
 											computation: new TimelineInterval(startedAt, Math.max(startedAt, events.at(-1)!.start + monoToPerf)),
 											exit: { kind: "code", code: exitResult >> 8 }, cleanExit: true,
 											whole: false, lease: childLease, signal: childSignal,
-											onBeforeSeal: () => { slot.canReserve = false; handedOff = true; return slot.reservation; },
+											onBeforeSeal: () => { canReserve = false; handedOff = true; return reservation; },
 											onChildSealed: (depCert, childObservation, childEphemeral) => {
 												const sealed = buildSealedChildSummary(
 													start, startOrder, childObservation, childObservation.output, endpoints, childEphemeral,
@@ -2931,9 +2905,9 @@ export class LinuxProcessReuseBackend {
 								} catch (error) {
 									if (!currentChildSignal().aborted) this.setError(undefined, `actor_child:${errorMessage(error)}`);
 								} finally {
-									slot.canReserve = false;
+									canReserve = false;
 									releaseChannelRef?.();
-									if (!handedOff) this.handoffs.withdraw(slot.reservation?.work);
+									if (!handedOff) this.handoffs.withdraw(reservation?.work);
 								}
 							}),
 						});
@@ -2979,16 +2953,17 @@ export class LinuxProcessReuseBackend {
 			const rootInterval = output
 				? { shell: invocation.shell, cwd: request.cwd, output, outputEndpoints, prototype, scheduling, computation: new TimelineInterval(began, ended), reservation: topReservation }
 				: undefined;
-			const rootDemand = rootSlot.reservation?.work.demand ?? new ComputationLease();
+			const rootDemand = rootInterval?.reservation?.work.demand;
 			const finishActorCommand = async () => {
 				await this.yieldPublication(rootDemand, publishSignal);
 				if (publishSignal.aborted || (!canAdopt && !files)) {
-					rootSlot.canReserve = false;
-					this.handoffs.withdraw(rootSlot.reservation?.work);
+					this.handoffs.withdraw(rootInterval?.reservation?.work);
 					return;
 				}
 				if (childStage2.length) {
-					const releaseChildWaits = childStage2.map((child) => rootDemand.waitOn(child.demand, { boosted: rootDemand.isBoosted, signal: publishSignal }));
+					const releaseChildWaits = rootDemand
+						? childStage2.map((child) => rootDemand.waitOn(child.demand, { boosted: rootDemand.isBoosted, signal: publishSignal }))
+						: [];
 					try { await Promise.allSettled(childStage2.map((c) => c.promise)); }
 					finally { for (const stop of releaseChildWaits) stop(); }
 				}
@@ -3015,8 +2990,7 @@ export class LinuxProcessReuseBackend {
 								prototype: rootInterval.prototype,
 								computation: rootInterval.computation, exit: exitOutcome(rootInterval.output),
 								cleanExit: rootInterval.output.code !== null && !rootInterval.output.signal,
-								whole: true, lease, signal: publishSignal,
-								onBeforeSeal: () => { rootSlot.canReserve = false; return rootSlot.reservation; },
+								whole: true, lease, reservation: rootInterval.reservation, signal: publishSignal,
 							});
 						}
 					} finally {
@@ -3035,15 +3009,11 @@ export class LinuxProcessReuseBackend {
 			if (rootInterval && !request.signal?.aborted && !this.disposal) {
 				for (const promote of promoteCleanChildren) promote();
 				if (
-					canAdopt && canPublishCompleted && rootInterval.prototype &&
+					rootInterval.reservation && canAdopt && canPublishCompleted && rootInterval.prototype &&
 					rootInterval.output.captureComplete !== false && rootInterval.output.code !== null &&
 					!rootInterval.output.signal && !hasNonAtimeWorkspaceMutation(rootWatch, rootSince)
 				) {
-					deliverReservation(
-						rootSlot,
-						() => (typeof rootInterval.prototype === "function" ? rootInterval.prototype() : Promise.resolve(undefined)),
-						lease, rootDemand,
-					);
+					this.markDelivered(rootInterval.reservation.work);
 				}
 				lifetime.defer(channel?.retain());
 				const publication = lifetime.move();
@@ -3053,8 +3023,7 @@ export class LinuxProcessReuseBackend {
 						.catch((error) => this.setError(undefined, `actor_observation:${errorMessage(error)}`)),
 				);
 			} else {
-				rootSlot.canReserve = false;
-				this.handoffs.withdraw(rootSlot.reservation?.work);
+				this.handoffs.withdraw(rootInterval?.reservation?.work);
 			}
 		} catch (error) {
 			this.setError(undefined, `actor_observation:${errorMessage(error)}`);
@@ -3103,7 +3072,7 @@ export class LinuxProcessReuseBackend {
 		const projection = new ExecutionPathProjection({ sourceRoot, workspaceRoot: sourceRoot });
 		const { invocation } = input;
 		const ready = await this.resolveReady();
-		const { prototype, scheduling, hostIdentityDigest } = await TimelineInterval.outside(() => {
+		const { prototype, hostIdentityDigest } = await TimelineInterval.outside(() => {
 			if (!request || !pathContains(sourceRoot, path.resolve(request.cwd))) throw new Error("process cwd is unmapped");
 			assertInvocationMatches(invocation, request);
 			return this.topLevelPrototype(invocation, request, projection);
@@ -3122,7 +3091,7 @@ export class LinuxProcessReuseBackend {
 			let transferred = false;
 			return {
 				kind: "work" as const,
-				computation: session, request: request!, prototype, scheduling, hostIdentityDigest, reservation,
+				computation: session, request: request!, reservation,
 				takeReservation: () => { transferred = true; return reservation; },
 				release: () => { if (!transferred) this.handoffs.withdraw(reserved.work); },
 			};
@@ -3183,14 +3152,16 @@ export class LinuxProcessReuseBackend {
 		};
 		const continuityReason = (proof: ReturnType<typeof executionDomainProof>) =>
 			session.sealedProof?.segments.find((seg) => seg.proof.reason)?.proof.reason || proof.reason;
-		const checkDynamicIdentity = (current: ReturnType<typeof captureHostProcessIdentitySync>) =>
-			!session.hostIdentityDigest
-				? (session.hasInvocation ? "process_identity_missing" : undefined)
-				: digestObject(current) !== session.hostIdentityDigest ? "process_execution_identity_changed" : undefined;
+		const verifyDynamicIdentitySync = () => {
+			const expected = session.hostIdentityDigest;
+			if (!expected) return session.hasInvocation ? "process_identity_missing" : undefined;
+			if (digestObject(captureHostProcessIdentitySync()) !== expected)
+				return "process_execution_identity_changed";
+		};
 		const verifyContinuity = () => {
 			if (!admission) return signal.aborted ? "admission_disposed" : "admission_unverified";
 			if (session.incompleteReasons.size) return `incomplete:${[...session.incompleteReasons].join(",")}`;
-			const identityReason = checkDynamicIdentity(captureHostProcessIdentitySync());
+			const identityReason = verifyDynamicIdentitySync();
 			if (identityReason) return identityReason;
 			if (!admission.validate()) return continuityReason(admission.proof) || "continuity_lost";
 		};
@@ -3211,24 +3182,29 @@ export class LinuxProcessReuseBackend {
 			cause: detail === undefined ? cause("freshness", code) : { stage: "freshness", code, detail },
 			metrics,
 		});
-		const disposed = () => admissionFailure("indeterminate", "process_session_disposed");
 		const inspectAdmission = async (): Promise<ResourceValidation> => {
-			if (signal.aborted) return disposed();
+			if (signal.aborted) return admissionFailure("indeterminate", "process_session_disposed");
 			try {
 				ready.collector.check();
 			} catch (error) {
 				return admissionFailure("indeterminate", "execution_domain_unavailable", errorMessage(error));
 			}
-			if (session.hasInvocation && !session.hostIdentityDigest)
+			const expectedDigest = session.hostIdentityDigest;
+			if (session.hasInvocation && !expectedDigest)
 				return admissionFailure("indeterminate", "process_identity_missing");
-			if (session.hostIdentityDigest) {
-				let current: ReturnType<typeof captureHostProcessIdentitySync>;
-				try { current = await captureHostProcessIdentity(); }
-				catch (error) {
-					return signal.aborted ? disposed() : admissionFailure("indeterminate", "process_execution_identity_unavailable", errorMessage(error));
+			if (expectedDigest) {
+				let currentDigest: Sha256Digest;
+				try {
+					currentDigest = digestObject(await captureHostProcessIdentity());
+				} catch (error) {
+					if (signal.aborted) return admissionFailure("indeterminate", "process_session_disposed");
+					return admissionFailure("indeterminate", "process_execution_identity_unavailable", errorMessage(error));
 				}
-				if (signal.aborted) return disposed();
-				if (checkDynamicIdentity(current)) { withdraw(); return admissionFailure("stale", "process_execution_identity_changed"); }
+				if (signal.aborted) return admissionFailure("indeterminate", "process_session_disposed");
+				if (currentDigest !== expectedDigest) {
+					withdraw();
+					return admissionFailure("stale", "process_execution_identity_changed");
+				}
 			}
 			if (!verifyContinuity()) return { status: "valid", metrics: zeroValidationMetrics() };
 			withdraw();
@@ -3262,7 +3238,7 @@ export class LinuxProcessReuseBackend {
 					...validation,
 					signal, failFast: true, collectProofs: true,
 				});
-				if (signal.aborted) return disposed();
+				if (signal.aborted) return admissionFailure("indeterminate", "process_session_disposed");
 				const metrics = { mode: "exact" as const, filesRead: result.filesRead, bytesRead: result.bytesRead };
 				if (result.status === "stale") {
 					const { staleDependency: dep, staleObserved, staleStage, changed } = result;
@@ -3296,7 +3272,7 @@ export class LinuxProcessReuseBackend {
 				admission = { proof, validate };
 				return { status: "valid", metrics };
 			} catch (error) {
-				if (signal.aborted) return disposed();
+				if (signal.aborted) return admissionFailure("indeterminate", "process_session_disposed");
 				throw error;
 			} finally {
 				if (admission?.proof !== proof) proof.close();
@@ -3416,23 +3392,11 @@ export class LinuxProcessReuseBackend {
 							session.prepared = undefined;
 							const reused = prior?.request === request ? prior : undefined;
 							if (prior && !reused) prior.release();
-							const reusableIdentity =
-								reused && digestObject(captureHostProcessIdentitySync()) === reused.hostIdentityDigest ? reused : undefined;
-							const nowPrep = performance.now();
-							const { output: { prototype, scheduling, hostIdentityDigest }, computation: preparation } = reusableIdentity
-								? {
-										output: {
-											prototype: reusableIdentity.prototype,
-											scheduling: reusableIdentity.scheduling,
-											hostIdentityDigest: reusableIdentity.hostIdentityDigest,
-										},
-										computation: new TimelineInterval(nowPrep, nowPrep),
-									}
-								: await TimelineInterval.outside(() =>
-										TimelineInterval.measure(() =>
-											this.topLevelPrototype(invocation, request, session.projection, environment),
-										),
-									);
+							const { output: { prototype, scheduling, hostIdentityDigest }, computation: preparation } = await TimelineInterval.outside(() =>
+								TimelineInterval.measure(() =>
+									this.topLevelPrototype(invocation, request, session.projection, environment),
+								),
+							);
 							session.scheduling = scheduling;
 							session.task.hostIdentityDigest = hostIdentityDigest;
 							this.add(session.task, "wholeCommandRequests");
@@ -3814,16 +3778,17 @@ export class LinuxProcessReuseBackend {
 	): Promise<HeldExecDecision> {
 		const native = { kind: "continue" } as const;
 		if (!owner.tail || owner.traceSettled || session.lifecycle.sealed) return native;
-		const inspected = await this.inspectHeldProc(held.pid, held.statusText, session.projection, {
+		const inspectedOrPending = this.inspectHeldProc(held.pid, held.statusText, session.projection, {
 			actorAuthority: false, signal: held.signal, pinFd: true,
 			skipExe: (target) => root.skip(held.pid, target),
 			probeAvailability: session.task.lease.isBoosted,
 			fastProbeOnly: true,
+			requireAvailable: session.task.lease.isBoosted,
 		});
+		const inspected = "then" in inspectedOrPending ? await inspectedOrPending : inspectedOrPending;
 		if (inspected.kind !== "ready") return native;
 		try {
-			const { snapshot, executable, cwd, imageSource, cachedExe, available } = inspected;
-			if (available === false) return native;
+			const { snapshot, executable, cwd, imageSource, cachedExe } = inspected;
 			const { context, argv, ...request } = snapshot;
 			const args = argv.slice(1);
 			this.add(session.task, "requests");
@@ -4347,11 +4312,13 @@ export class LinuxProcessReuseBackend {
 									if (filesystemObservationDigest(hostStat, fields) === obs.digest) continue;
 									const atimeOnly =
 										fields.includes("atimeNs") &&
-										isSelfRelatimeAdvance(
-											{ atimeNs: obs.atimeNs, nonAtimeDigest: obs.nonAtimeDigest },
-											{ atimeNs: hostStat.atimeNs, nonAtimeDigest: filesystemObservationDigest(hostStat, fields.filter((f) => f !== "atimeNs")) },
-											true,
-										);
+										obs.nonAtimeDigest !== undefined &&
+										obs.atimeNs !== undefined &&
+										hostStat.atimeNs > obs.atimeNs &&
+										filesystemObservationDigest(
+											hostStat,
+											fields.filter((field) => field !== "atimeNs"),
+										) === obs.nonAtimeDigest;
 									if (atimeOnly) {
 										if (check.pureAtime.has(changedKey)) continue;
 										const selfTouched = (view: LiveProbeView) =>
@@ -5639,7 +5606,7 @@ export class LinuxProcessReuseBackend {
 		}
 		return { available, getArgv: () => cachedArgv };
 	}
-	private async inspectHeldProc(
+	private inspectHeldProc(
 		pid: number,
 		statusText: string | undefined,
 		projection: ExecutionPathProjection,
@@ -5688,17 +5655,27 @@ export class LinuxProcessReuseBackend {
 			const probe = options.probeAvailability
 				? this.probeHeldExecAvailability(pid, projection.toLogical(executable), options.actorAuthority, options.fastProbeOnly, options.signal)
 				: undefined;
-			const available = probe
-				? (typeof probe.available === "boolean" ? probe.available : await probe.available)
-				: (options.actorAuthority ? false : undefined);
-			if (options.requireAvailable && !available) { if (fd !== undefined) closeSync(fd); return { kind: "miss" as const }; }
-			const descriptorNames = options.checkDescriptors ? checkReplayableDescriptors(pid) : undefined;
-			installedStat ??= statSync(installed, { bigint: true });
-			const snapshot = inspectHeldExecProcessSync(pid, executable, options.actorAuthority, descriptorNames, {
-				cwd: logicalCwd, argv: probe?.getArgv(), statusText,
+			const finish = (available: boolean | undefined) => {
+				try {
+					if (options.requireAvailable && !available) { if (fd !== undefined) closeSync(fd); return { kind: "miss" as const }; }
+					const descriptorNames = options.checkDescriptors ? checkReplayableDescriptors(pid) : undefined;
+					installedStat ??= statSync(installed, { bigint: true });
+					const snapshot = inspectHeldExecProcessSync(pid, executable, options.actorAuthority, descriptorNames, {
+						cwd: logicalCwd, argv: probe?.getArgv(), statusText,
+					});
+					const cachedExe = installedStat.nlink ? cachedCapture(installedStat, executable) : undefined;
+					return { kind: "ready" as const, fd, installed, imageSource, executable, cwd, installedStat, cachedExe, available, snapshot };
+				} catch (error) {
+					if (fd !== undefined) closeSync(fd);
+					throw error;
+				}
+			};
+			if (!probe) return finish(options.actorAuthority ? false : undefined);
+			if (typeof probe.available === "boolean" || probe.available === undefined) return finish(probe.available);
+			return probe.available.then(finish, (error) => {
+				if (fd !== undefined) closeSync(fd);
+				throw error;
 			});
-			const cachedExe = installedStat.nlink ? cachedCapture(installedStat, executable) : undefined;
-			return { kind: "ready" as const, fd, installed, imageSource, executable, cwd, installedStat, cachedExe, available, snapshot };
 		} catch (error) {
 			if (fd !== undefined) closeSync(fd);
 			throw error;
@@ -5745,10 +5722,11 @@ export class LinuxProcessReuseBackend {
 			}
 			const sourceRoot = path.resolve(process.sourceRoot);
 			const projection = new ExecutionPathProjection({ sourceRoot, workspaceRoot: sourceRoot });
-			const inspected = await this.inspectHeldProc(process.pid, process.statusText, projection, {
+			const inspectedOrPending = this.inspectHeldProc(process.pid, process.statusText, projection, {
 				actorAuthority: true, signal: process.signal, requireCwdWithin: sourceRoot,
 				probeAvailability: reuseEnabled, fastProbeOnly: false, requireAvailable: !record, checkDescriptors: true,
 			});
+			const inspected = "then" in inspectedOrPending ? await inspectedOrPending : inspectedOrPending;
 			if (inspected.kind === "cwd_outside") {
 				this.setError(undefined, "actor_bypass:cwd_outside_workspace", "bypasses");
 				return measured({ kind: "continue" });
